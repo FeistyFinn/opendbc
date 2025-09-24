@@ -341,10 +341,13 @@ typedef struct {
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
-  // TODO: Only LKAS (non-emergency) is currently supported since we've only seen it
+  // Car-initiated steering outside of autopilot (sunnypilot/VTB: any non-NONE DAS_steeringControlType):
+  // Lane Departure Avoidance, Emergency Lane Departure Avoidance, Autopark
   bool tesla_stock_lkas;
   bool tesla_stock_lkas_prev;
-  // Only Summon is currently supported due to Autopark not setting Autopark state properly
+  // Summon (includes Smart Summon), from DI_autoparkState
+  // Only works while car is "off" when activated
+  // TODO: Fix when car is "on"
   bool tesla_autopark;
   bool tesla_autopark_prev;
 

@@ -153,10 +153,10 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
     safety.brake_pressed = ((msg->data[3] >> 5) & 0x03U) == 2U;
   }
 
-  // Cruise and Autopark/Summon state
+  // Cruise and Summon state
   if (msg_matches(msg, 0x286U, 0U)) {
-    // Autopark state
-    uint8_t autopark_state = (msg->data[3] >> 1) & 0x0FU;  // DI_autoparkState
+    // Summon state (safety.tesla_autopark keeps upstream's name)
+    uint8_t autopark_state = (msg->data[3] >> 1) & 0x0FU;  // DI_autoparkState (used by Summon, not actually used by autopark)
     bool tesla_autopark_now = (autopark_state == 3U) ||  // ACTIVE
                               (autopark_state == 4U) ||  // COMPLETE
                               (autopark_state == 9U);    // SELFPARK_STARTED
@@ -188,7 +188,9 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
   // DAS_steeringControl
   if (msg_matches(msg, 0x488U, 2U)) {
     uint8_t steering_control_type = msg->data[2] >> 5;  // DAS_steeringControlType
-    bool tesla_stock_lkas_now = steering_control_type == (uint8_t)tesla_get_steer_ctrl_type(2);  // "LANE_KEEP_ASSIST"
+    // VTB: any car-initiated steering outside of Autopilot latches (Lane Departure Avoidance, Emergency Lane
+    // Departure Avoidance, Autopark), not only LANE_KEEP_ASSIST. Deliberately broader than upstream; keep it on a sync.
+    bool tesla_stock_lkas_now = steering_control_type != 0U;  // not "NONE"
 
     tesla_latch_rising_edge(tesla_stock_lkas_now, &safety.tesla_stock_lkas_prev, &safety.tesla_stock_lkas, safety.controls_allowed || safety.controls_allowed_lateral);
   }
