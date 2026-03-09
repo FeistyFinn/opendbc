@@ -84,16 +84,14 @@ static bool tesla_get_quality_flag_valid(const CANPacket_t *msg) {
   return valid;
 }
 
-static int tesla_get_steer_ctrl_type(const int ctrl_type) {
-  int steer_ctrl_type = ctrl_type;
+// openpilot only sends ANGLE_CONTROL (cooperative steering replaces the LANE_KEEP_ASSIST interface).
+// FSD 14 swaps the ANGLE_CONTROL and LANE_KEEP_ASSIST values.
+static uint8_t tesla_angle_ctrl_type(void) {
+  uint8_t angle_ctrl_type = 1U;  // ANGLE_CONTROL
   if (safety_setup.tesla_fsd_14) {
-    if (ctrl_type == 1) {
-      steer_ctrl_type = 2;
-    } else {
-      steer_ctrl_type = 1;
-    }
+    angle_ctrl_type = 2U;
   }
-  return steer_ctrl_type;
+  return angle_ctrl_type;
 }
 
 static void tesla_latch_rising_edge(bool now, bool *prev, bool *latched, bool engaged) {
@@ -231,18 +229,15 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     // We use 1/10 deg as a unit here
     int desired_angle = from_offset(GET_BYTES_BE(msg, 0, 2) & 0x7FFFU, 16384);
     uint8_t steer_control_type = msg->data[2] >> 5;  // DAS_steeringControlType
-    const int angle_ctrl_type = tesla_get_steer_ctrl_type(1);
-    const int lkas_ctrl_type = tesla_get_steer_ctrl_type(2);
-    bool steer_control_enabled = (steer_control_type == (uint8_t)angle_ctrl_type) ||  // ANGLE_CONTROL
-                                 (steer_control_type == (uint8_t)lkas_ctrl_type);     // LANE_KEEP_ASSIST
+    const uint8_t angle_ctrl_type = tesla_angle_ctrl_type();
+    bool steer_control_enabled = steer_control_type == angle_ctrl_type;  // ANGLE_CONTROL
 
     if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
       violation = true;
     }
 
-    bool valid_steer_control_type = (steer_control_type == 0U) ||                        // NONE
-                                    (steer_control_type == (uint8_t)angle_ctrl_type) ||  // ANGLE_CONTROL
-                                    (steer_control_type == (uint8_t)lkas_ctrl_type);     // LANE_KEEP_ASSIST
+    bool valid_steer_control_type = (steer_control_type == 0U) ||              // NONE
+                                    (steer_control_type == angle_ctrl_type);  // ANGLE_CONTROL
     if (!valid_steer_control_type) {
       violation = true;
     }
