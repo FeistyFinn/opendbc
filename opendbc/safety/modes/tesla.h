@@ -359,6 +359,8 @@ static safety_config tesla_init(uint16_t param) {
   } else {
     safety_setup.tesla_mads_screen_button_fingers = 0U;
   }
+  // Tesla keeps longitudinal actuation available during gas override (cooperative driving)
+  safety.longitudinal_allowed_on_gas = true;
   // we need to assume Autopark/Summon on startup since DI_state is a low freq msg.
   // this is so that we don't fault if starting while these systems are active
   safety.tesla_autopark = true;
