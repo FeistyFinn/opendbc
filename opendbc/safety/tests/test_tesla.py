@@ -56,6 +56,25 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
   def _get_steer_cmd_angle_max(self, speed):
     return get_max_angle_vm(max(speed, 1), self.VM, CarControllerParams)
 
+  def test_no_disengage_on_gas(self):
+    # Tesla keeps longitudinal actuation available during gas override (cooperative driving),
+    # unlike the base behavior which blocks longitudinal while the gas pedal is pressed.
+    self._rx(self._user_gas_msg(0))
+    self.safety.set_controls_allowed(True)
+    self._rx(self._user_gas_msg(self.GAS_PRESSED_THRESHOLD + 1))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_longitudinal_allowed())
+
+  def test_longitudinal_allowed_on_gas_reset_on_mode_change(self):
+    # the opt-in is safety mode state: setting any other safety mode resets it, so it never leaks past Tesla
+    self.safety.set_controls_allowed(True)
+    self.safety.set_gas_pressed_prev(True)
+    self.assertTrue(self.safety.get_longitudinal_allowed())
+    self.safety.set_safety_hooks(CarParams.SafetyModel.toyota, 0)
+    self.safety.set_controls_allowed(True)
+    self.safety.set_gas_pressed_prev(True)
+    self.assertFalse(self.safety.get_longitudinal_allowed())
+
   def setUp(self):
     super().setUp()
     self.VM = VehicleModel(get_safety_CP())

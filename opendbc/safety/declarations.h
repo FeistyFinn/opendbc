@@ -288,6 +288,7 @@ typedef struct {
   bool relay_malfunction;
   bool gas_pressed;
   bool gas_pressed_prev;
+  bool longitudinal_allowed_on_gas;  // brand opt-in (Tesla cooperative driving): allow longitudinal actuation while the gas pedal is pressed
   bool brake_pressed;
   bool brake_pressed_prev;
   bool regen_braking;
