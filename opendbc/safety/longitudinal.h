@@ -4,7 +4,8 @@
 #include "opendbc/safety/declarations.h"
 
 bool get_longitudinal_allowed(void) {
-  return safety.controls_allowed;
+  // gas press blocks longitudinal actuation, unless the current safety mode opts in (e.g. Tesla cooperative driving)
+  return safety.controls_allowed && (!safety.gas_pressed_prev || safety.longitudinal_allowed_on_gas);
 }
 
 // Safety checks for longitudinal actuation
