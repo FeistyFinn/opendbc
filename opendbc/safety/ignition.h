@@ -10,6 +10,8 @@
 // read and reset by panda's firmware
 extern bool ignition_can;
 extern uint32_t ignition_can_cnt;
+extern bool wake_on_can;
+extern uint32_t wake_on_can_cnt;
 void ignition_can_reset(void);
 void ignition_can_hook(const CANPacket_t *msg);
 
@@ -18,6 +20,8 @@ void ignition_can_hook(const CANPacket_t *msg);
 
 bool ignition_can = false;
 uint32_t ignition_can_cnt = 0U;
+bool wake_on_can = false;
+uint32_t wake_on_can_cnt = 0U;
 
 // previous message counter per ignition message, IGNITION_NO_COUNTER if none was seen yet
 static uint8_t prev_counter_rivian = IGNITION_NO_COUNTER;
@@ -34,6 +38,8 @@ static bool tesla_door_open = false;
 void ignition_can_reset(void) {
   ignition_can = false;
   ignition_can_cnt = 0U;
+  wake_on_can = false;
+  wake_on_can_cnt = 0U;
   prev_counter_rivian = IGNITION_NO_COUNTER;
   prev_counter_tesla = IGNITION_NO_COUNTER;
   prev_counter_tesla_gear = IGNITION_NO_COUNTER;
@@ -70,9 +76,17 @@ void ignition_can_hook(const CANPacket_t *msg) {
   // Tesla Model 3/Y exception - wake while LV power state is active
   if (msg_matches(msg, 0x221U, 0U, 8U)) {
     // 0x221 overlaps with Rivian which has random data on byte 0
-    // VTB: VCFRONT_LVPowerState->VCFRONT_vehiclePowerState does NOT drive ignition_can, DI_gear does (below).
-    // It reads DRIVE while in Park, so it would flap ignition and silently undo go-offroad-on-Park. Keep it on a sync.
-    prev_counter_tesla = msg->data[6] >> 4;
+    uint8_t counter = msg->data[6] >> 4;
+
+    if ((prev_counter_tesla != IGNITION_NO_COUNTER) && (counter == ((prev_counter_tesla + 1U) % 16U))) {
+      // VCFRONT_LVPowerState->VCFRONT_vehiclePowerState
+      // VTB: it does NOT drive ignition_can, DI_gear does (below). It reads DRIVE while in Park, so it would flap
+      // ignition and silently undo go-offroad-on-Park. Keep it on a sync.
+      uint8_t power_state = (msg->data[0] >> 5U) & 0x3U;
+      wake_on_can = power_state != 0U;  // not VEHICLE_POWER_STATE_OFF
+      wake_on_can_cnt = 0U;
+    }
+    prev_counter_tesla = counter;
   }
 
   // Tesla Model 3/Y exception - drive gears -> ignition
