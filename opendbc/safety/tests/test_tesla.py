@@ -516,6 +516,35 @@ class TestTeslaGearIgnition(common.CanIgnitionSafetyTest):
     self.assertFalse(self.safety.get_ignition_can())
 
 
+class TestTeslaWakeOnCan(common.CanIgnitionSafetyTest):
+  # 0x221 VCFRONT_vehiclePowerState drives wake_on_can only: the common ignition harness, read through wake_on_can
+  DBC = TESLA_DBC
+  IGNITION_VALUES = range(4)
+  IGNITION_ON_VALUES = {1, 2, 3}  # every state but VEHICLE_POWER_STATE_OFF
+  IGNITION_COUNTER_MOD = 16
+
+  def _ignition_msg(self, value, counter=None, bus=0):
+    return self.packer.make_can_msg_safety("VCFRONT_LVPowerState", bus,
+                                           {"VCFRONT_LVPowerStateCounter": counter, "VCFRONT_vehiclePowerState": value})
+
+  def _ignition(self, msg, read: bool) -> bool:
+    # wake_on_can_cnt is panda firmware's wake timeout: each msg read resets it, an ignored one leaves it be
+    self.safety.set_wake_on_can_cnt(1234)
+    self.safety.ignition_can_hook(msg)
+    self.assertEqual(read, self.safety.get_wake_on_can_cnt() == 0, "msg read" if read else "msg ignored")
+    self.assertFalse(self.safety.get_ignition_can())
+    return self.safety.get_wake_on_can()
+
+  # 0x221 VCFRONT_LVPowerState is decoupled from ignition (now drives wake_on_can only) - regression guard
+  def test_lv_power_state_does_not_set_ignition(self):
+    self.safety.ignition_can_cnt = 1234
+    self.safety.ignition_can_hook(self._ignition_msg(3, 0))  # VEHICLE_POWER_STATE_DRIVE
+    self.safety.ignition_can_hook(self._ignition_msg(3, 1))
+    self.assertTrue(self.safety.get_wake_on_can())
+    self.assertFalse(self.safety.get_ignition_can())
+    self.assertEqual(1234, self.safety.ignition_can_cnt)
+
+
 class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
 
   LONGITUDINAL = False
