@@ -90,6 +90,8 @@ void ignition_can_hook(const CANPacket_t *msg) {
   }
 
   // Tesla Model 3/Y exception - drive gears -> ignition
+  // 0x118 (DI_systemStatus) is a common CAN id shared by other brands; the counter-gate plus the
+  // drive-gear value check (2/3/4) guard against a non-Tesla frame spuriously setting ignition.
   if (msg_matches(msg, 0x118U, 0U, 8U)) {
     uint8_t counter = msg->data[1] & 0x0FU;
 
