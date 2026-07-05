@@ -130,6 +130,18 @@ bool get_ignition_can(void){
   return ignition_can;
 }
 
+bool get_wake_on_can(void){
+  return wake_on_can;
+}
+
+uint32_t get_wake_on_can_cnt(void){
+  return wake_on_can_cnt;
+}
+
+void set_wake_on_can_cnt(uint32_t c){
+  wake_on_can_cnt = c;
+}
+
 bool get_relay_malfunction(void){
   return safety.relay_malfunction;
 }
