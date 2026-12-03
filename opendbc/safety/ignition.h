@@ -90,8 +90,12 @@ void ignition_can_hook(const CANPacket_t *msg) {
   }
 
   // Tesla Model 3/Y exception - drive gears -> ignition
-  // 0x118 (DI_systemStatus) is a common CAN id shared by other brands; the counter-gate plus the
-  // drive-gear value check (2/3/4) guard against a non-Tesla frame spuriously setting ignition.
+  // 0x118 (DI_systemStatus) is a common CAN id shared by other brands. The counter gate and the gear-value check
+  // (2/3/4) only filter random or non-sequential traffic -- they do NOT make the hook Tesla-only: Subaru Global's
+  // 0x118 Steering_Torque_2 carries a sequential COUNTER in the same nibble, and the top bits of its
+  // Steer_Torque_Output land in the DI_gear bits, so steering effort there toggles ignition_can. That is harmless
+  // only because those cars have a harness ignition line (consumers OR ignitionCan with it) and the frames stop
+  // with the car. Do not rely on this hook for a car without an ignition line other than the Tesla.
   if (msg_matches(msg, 0x118U, 0U, 8U)) {
     uint8_t counter = msg->data[1] & 0x0FU;
 
