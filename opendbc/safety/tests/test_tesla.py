@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import itertools
 import unittest
 import numpy as np
 
@@ -292,6 +293,16 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
       engaged = controls_allowed or controls_allowed_lateral
       self.assertEqual(-1 if engaged else 0, self.safety.safety_fwd_hook(2, lkas_msg_cam.addr))
 
+  def test_stock_steering_control_any_type_latches(self):
+    # VTB: any car-initiated steering (DAS_steeringControlType other than NONE) latches while disengaged, not only LKAS
+    for steer_control_type in range(8):
+      self.setUp()
+      msg_cam = self.packer.make_can_msg_safety("DAS_steeringControl", 2, {"DAS_steeringControlType": steer_control_type})
+      self.assertEqual(1, self._rx(msg_cam))
+      latched = steer_control_type != self.steer_control_types["NONE"]
+      self.assertEqual(0 if latched else -1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl), steer_control_type)
+      self.assertEqual(not latched, self._tx(self._angle_cmd_msg(0, state=False)), steer_control_type)
+
   # Tesla uses get_max_angle_delta_vm and get_max_angle_vm for real lateral accel and jerk limits
   # TODO: integrate this into AngleSteeringSafetyTest
   def test_angle_cmd_when_enabled(self):
@@ -469,11 +480,72 @@ class TestTeslaGearIgnition(common.CanIgnitionSafetyTest):
   def _gear_msg(self, counter, gear):
     return self._ignition_msg(gear, counter)
 
-  def _ui_msg(self, counter, buckled, door_open):
-    return self.packer.make_can_msg_safety("UI_warning", 0,
+  def _ui_msg(self, counter, buckled, door_open, bus=0):
+    return self.packer.make_can_msg_safety("UI_warning", bus,
                                            {"UI_warningCounter": counter,
                                             "buckleStatus": 1 if buckled else 0,
                                             "anyDoorOpen": 1 if door_open else 0})
+
+  def _park_ignition(self, *ui_msgs) -> bool:
+    # ignition in Park after D, with the seatbelt and door state that the UI_warning msgs leave behind
+    for msg in ui_msgs:
+      self.safety.ignition_can_hook(msg)
+    self._send_first(4, 0)
+    self.assertTrue(self._send(4, 1))
+    return self._send(1, 2)
+
+  def test_ignition_held_on_invalid_gear(self):
+    # DI_GEAR_INVALID (0), the undefined 5 and 6 and DI_GEAR_SNA (7) are read, but hold ignition where it was
+    for prev, value in itertools.product((self._on, self._off), (0, 5, 6, 7)):
+      self.safety.init_tests()
+      self._send_first(prev, 0)
+      ignition = self._send(prev, 1)
+      self.assertEqual(prev in self.IGNITION_ON_VALUES, ignition)
+      self.assertEqual(ignition, self._send(value, 2), (prev, value))
+      self.assertEqual(ignition, self._send(value, 3), (prev, value))
+
+  def test_ui_warning_first_msg_not_read(self):
+    # like the ignition msgs, the first UI_warning after init has no counter to follow
+    for counter in range(16):
+      self.safety.init_tests()
+      self.assertFalse(self._park_ignition(self._ui_msg(counter, True, False)), counter)
+
+  def test_ui_warning_counter_wrap(self):
+    for counter in range(16):
+      self.safety.init_tests()
+      self.assertTrue(self._park_ignition(self._ui_msg(counter, False, False), self._ui_msg((counter + 1) % 16, True, False)), counter)
+
+  def test_ui_warning_counter_skipped(self):
+    # a skipped or repeated UI_warning counter is not read, and the next consecutive one is
+    for counter in range(16):
+      latched = (self._ui_msg(counter, True, False), self._ui_msg((counter + 1) % 16, True, False))
+      skipped = self._ui_msg((counter + 3) % 16, False, False)
+      self.safety.init_tests()
+      self.assertTrue(self._park_ignition(*latched, skipped, skipped), counter)
+      self.safety.init_tests()
+      self.assertFalse(self._park_ignition(*latched, skipped, self._ui_msg((counter + 4) % 16, False, False)), counter)
+
+  def test_ui_warning_init_resets(self):
+    # init_tests forgets the latched seatbelt and the previous UI_warning counter
+    self.safety.ignition_can_hook(self._ui_msg(0, True, False))
+    self.safety.ignition_can_hook(self._ui_msg(1, True, False))
+    self.safety.init_tests()
+    self.assertFalse(self._park_ignition())
+    self.safety.init_tests()
+    self.safety.ignition_can_hook(self._ui_msg(0, True, False))
+    self.safety.init_tests()
+    self.assertFalse(self._park_ignition(self._ui_msg(1, True, False)))
+
+  def test_ui_warning_wrong_bus_or_length(self):
+    # a UI_warning on another bus or with another length is ignored, and doesn't advance the previous counter
+    for bus, length_delta in ((1, 0), (2, 0), (3, 0), (0, -1), (0, 1)):
+      wrong = self._ui_msg(1, True, False, bus=bus)
+      if length_delta:
+        wrong = libsafety_py.make_CANPacket(wrong[0].addr, wrong[0].bus, bytes(wrong[0].data[0:7 + length_delta]))
+      self.safety.init_tests()
+      self.assertFalse(self._park_ignition(self._ui_msg(0, True, False), wrong), (bus, length_delta))
+      self.safety.init_tests()
+      self.assertTrue(self._park_ignition(self._ui_msg(0, True, False), wrong, self._ui_msg(1, True, False)), (bus, length_delta))
 
   def test_ignition_off_park_seatbelt_latched_door_closed(self):
     self.safety.ignition_can_hook(self._ui_msg(0, True, False))
