@@ -41,7 +41,11 @@ STEER_OVERRIDE_MAX_TORQUE = 2.5 # Nm - typical torque before EPS disengages due 
 STEER_INERTIA_TORQUE_LIMIT = STEER_OVERRIDE_MAX_TORQUE # safety clamp on the FF term
 STEER_OVERRIDE_TORQUE_RANGE = STEER_OVERRIDE_MAX_TORQUE - STEER_OVERRIDE_MIN_TORQUE
 
-STEER_OVERRIDE_STANDSTILL_VEGO = 0.1 # m/s - below this speed the holding-torque estimate collapses (angle/torque_to_angle blows up)
+# m/s - at/below this speed a released override is HELD, not centered: neutral_torque (the torque the offset implies
+# against self-aligning) is taken as 0, since a stopped car has no self-aligning torque, so the wheel stays where the
+# driver left it and unwinds once moving (tau = torque_to_angle / DELTA_GAIN_LIMIT, ~1.44 s below ~3.3 m/s). This is
+# behavior, not a numerical guard: torque_to_angle stays finite at 0 m/s (max(1, vEgo) and the STEER_ANGLE_MAX clamp).
+STEER_OVERRIDE_STANDSTILL_VEGO = 0.1
 STEER_OVERRIDE_MAX_LAT_ACCEL = 2.0 # m/s^2 - determines angle rate - speed dependent - similar to Tesla comfort steering mode
 STEER_OVERRIDE_TARGET_ANGLE_MAX = CarControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX  # deg
 
