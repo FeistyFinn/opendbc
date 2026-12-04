@@ -26,6 +26,7 @@ from opendbc.sunnypilot.car.tesla.coop_steering import (
   STEER_OVERRIDE_TORQUE_RANGE,
   STEER_OVERRIDE_MAX_LAT_ACCEL,
   STEER_OVERRIDE_TARGET_ANGLE_MAX,
+  STEER_OVERRIDE_DELTA_GAIN_LIMIT,
   STEER_RESUME_RATE_LIMIT_RAMP_RATE,
 )
 
@@ -315,6 +316,46 @@ class TestCoopSteering(unittest.TestCase):
 
   def test_release_returns_to_zero_at_30_mps(self):
     self._check_release_returns_to_zero_at_speed(30.0)
+
+  # --- standstill hold + pull-away unwind (first comma 4 drive: offsets up to 19 deg held across stops, 64 s in total) ---
+
+  def _hold_at_standstill(self, v_hold=0.0):
+    cp_sp = _cp_sp(coop=True)
+    c = CoopSteeringCarController()
+    _settle(c, cp_sp, _cs(steering_torque=2.0, v_ego=v_hold), frames=300)
+    held = c.angle_override
+    assert abs(held) > 1.0
+    _settle(c, cp_sp, _cs(steering_torque=0.0, v_ego=v_hold), frames=500)   # hands off, still (nearly) stopped
+    return c, cp_sp, held
+
+  def test_release_at_standstill_holds_the_override(self):
+    # Stopped, a released override is HELD (no centering pull), not unwound: the wheel stays where the driver left it.
+    # Also at the small +/- speeds the speed estimate reads around a stop, i.e. the whole |vEgo| <= 0.1 m/s band.
+    for v in (0.0, 0.08, -0.08):
+      with self.subTest(v_ego=v):
+        c, _, held = self._hold_at_standstill(v)
+        assert c.angle_override == held, (v, c.angle_override, held)
+
+  def test_release_just_above_the_standstill_band_unwinds(self):
+    c, cp_sp, held = self._hold_at_standstill()
+    _settle(c, cp_sp, _cs(steering_torque=0.0, v_ego=0.15), frames=10)
+    assert abs(c.angle_override) < abs(held), (c.angle_override, held)
+
+  def test_pull_away_after_standstill_hold_unwinds_with_the_low_speed_time_constant(self):
+    # Moving again, the held offset decays geometrically: each frame by DELTA_GAIN_LIMIT * DT / k, where k = 180 deg/Nm
+    # below ~3.3 m/s (the STEER_ANGLE_MAX clamp), i.e. tau = k / 125 = 1.44 s = 72 frames.
+    c, cp_sp, held = self._hold_at_standstill()
+    k = get_override_torque_to_angle(1.0, VM, STEER_OVERRIDE_MAX_LAT_ACCEL)
+    assert _approx(k, STEER_OVERRIDE_TARGET_ANGLE_MAX / STEER_OVERRIDE_TORQUE_RANGE, rel=1e-9)
+    per_frame = 1.0 - STEER_OVERRIDE_DELTA_GAIN_LIMIT * DT_LAT_CTRL / k
+    tau_frames = round(k / STEER_OVERRIDE_DELTA_GAIN_LIMIT / DT_LAT_CTRL)
+    assert tau_frames == 72
+    for n in (1, tau_frames, tau_frames):                                     # cumulative: 1, 73, 145 frames
+      before = c.angle_override
+      _settle(c, cp_sp, _cs(steering_torque=0.0, v_ego=1.0), frames=n)
+      assert _approx(c.angle_override, before * per_frame ** n, rel=1e-9), (n, c.angle_override, before * per_frame ** n)
+    out = _settle(c, cp_sp, _cs(steering_torque=0.0, v_ego=1.0), frames=6 * tau_frames)
+    assert abs(out.steeringAngleDeg) < 0.5, out.steeringAngleDeg
 
   # --- speed-dependent max-offset envelope ---
 
