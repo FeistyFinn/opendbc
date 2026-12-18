@@ -183,17 +183,27 @@ def _scroll_tilt_function(params_dict: dict[str, str], param: str, default: int)
   return function if function in (ScrollTiltFunction.PERSONALITY, ScrollTiltFunction.MADS) else ScrollTiltFunction.OFF
 
 
+def _mads_enabled(params_dict: dict[str, str]) -> bool:
+  """The Mads param (openpilot passes a bool): on when absent, its default, and off only when it reads as 0 / false"""
+  return str(params_dict.get("Mads", True)).strip().lower() not in ("0", "false")
+
+
 def _initialize_tesla_scroll_tilt(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
                                   params_dict: dict[str, str]) -> None:
   """VTB: maps each right scroll-wheel tilt click to its function. The openpilot flags (read by carstate_ext) and the
   panda's MADS bits are set here together, from the same car start, so the two sides can never disagree on which
   clicks are a MADS button: an openpilot MADS toggle the panda did not see is a controlsMismatchLateral storm. The tilt
   is read from VCLEFT_switchStatus on the vehicle bus, so a car without it in its fingerprint gets no tilt function
-  (the panda would otherwise wait for a message that never comes and refuse controls)."""
+  (the panda would otherwise wait for a message that never comes and refuse controls). With MADS off (the Mads param)
+  a click mapped to MADS gets no function either: there is no MADS to toggle, and the 0x3C2 RX check a MADS click arms
+  in the panda could then only cost a full disengagement for a button that does nothing."""
   if CP.brand != 'tesla' or not CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS or not CP_SP.flags & TeslaFlagsSP.HAS_SWC_STATUS:
     return
+  mads_enabled = _mads_enabled(params_dict)
   for param, default, personality_flag, mads_flag, mads_safety_flag in TESLA_SCROLL_TILT_CLICKS:
     function = _scroll_tilt_function(params_dict, param, default)
+    if function == ScrollTiltFunction.MADS and not mads_enabled:
+      function = ScrollTiltFunction.OFF
     if function == ScrollTiltFunction.PERSONALITY:
       CP_SP.flags |= personality_flag.value
     elif function == ScrollTiltFunction.MADS:
