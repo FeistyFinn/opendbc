@@ -41,7 +41,7 @@ def _lkas_presses(events) -> int:
   return sum(1 for pressed, t in events if pressed and t == ButtonType.lkas)
 
 
-# --- scroll-wheel genericToggle + gas+scroll gap-adjust combo (drives the full update() path) ---
+# --- scroll-wheel genericToggle (drives the full update() path) ---
 
 def _ext_no_vehicle_bus() -> CarStateExt:
   # CarStateExt without the vehicle bus, so update() skips the infotainment N-finger path and only the
@@ -60,10 +60,6 @@ def _parsers(scroll: int):
                                    "UI_warning": {"scrollWheelPressed": scroll}}),
     Bus.ap_party: SimpleNamespace(vl={"DAS_status": {"DAS_fusedSpeedLimit": 0}}),
   }
-
-
-def _gap_presses(ret) -> int:
-  return sum(1 for be in ret.buttonEvents if be.pressed and be.type == ButtonType.gapAdjustCruise)
 
 
 class TestCarStateExt(unittest.TestCase):
@@ -162,42 +158,23 @@ class TestCarStateExt(unittest.TestCase):
     ext.update_ext(ret, ret_sp, _parsers(scroll=1))
     assert ret.genericToggle
 
-  def test_gas_scroll_combo_emits_one_gap_adjust(self):
-    # gas + scroll pressed while cruise is enabled -> exactly one gapAdjustCruise press on the rising
-    # edge, and none while the combo is held (rising-edge only, no re-fire).
+  def test_gas_scroll_pulses_never_emit_gap_adjust(self):
+    # scrollWheelPressed also rises on plain scroll ROLLING, so gas + cruise + scroll activity must never
+    # become a gapAdjustCruise press (it stepped the driving personality by itself). genericToggle is
+    # still mirrored for logging.
     ext = _ext_no_vehicle_bus()
     ret_sp = structs.CarStateSP()
-    # each frame is a FRESH CarState (the base rebuilds it every cycle); only ext state persists.
-    ret = structs.CarState()
-    ret.gasPressed = True
-    ret.cruiseState.enabled = True
-    ext.update_ext(ret, ret_sp, _parsers(scroll=1))
-    assert _gap_presses(ret) == 1
-    ret = structs.CarState()  # next frame, combo still held
-    ret.gasPressed = True
-    ret.cruiseState.enabled = True
-    ext.update_ext(ret, ret_sp, _parsers(scroll=1))
-    assert _gap_presses(ret) == 0
-
-  def test_gas_scroll_combo_requires_cruise_and_gas(self):
-    # No gap-adjust when cruise is disabled (or gas released), even with the scroll wheel pressed.
-    ret, ret_sp = structs.CarState(), structs.CarStateSP()
-    ret.gasPressed = True
-    ret.cruiseState.enabled = False
-    ext = _ext_no_vehicle_bus()
-    ext.update_ext(ret, ret_sp, _parsers(scroll=1))
-    assert _gap_presses(ret) == 0
-
-    ret2 = structs.CarState()
-    ret2.gasPressed = False
-    ret2.cruiseState.enabled = True
-    ext2 = _ext_no_vehicle_bus()
-    ext2.update_ext(ret2, ret_sp, _parsers(scroll=1))
-    assert _gap_presses(ret2) == 0
+    for scroll in (0, 1, 0, 1, 0, 1, 1, 0):
+      ret = structs.CarState()  # each frame is a FRESH CarState; only ext state persists
+      ret.gasPressed = True
+      ret.cruiseState.enabled = True
+      ext.update_ext(ret, ret_sp, _parsers(scroll=scroll))
+      assert len(ret.buttonEvents) == 0
+      assert ret.genericToggle == bool(scroll)
 
   def test_update_preserves_base_button_events(self):
     # ext.update_ext() runs AFTER base carstate.py has already populated ret.buttonEvents (e.g. the ACC
-    # cancel emitted on DAS_accState->13). It must APPEND its scroll/gap events, not replace the list,
+    # cancel emitted on DAS_accState->13). It must APPEND its own events, not replace the list,
     # or the stock cancel/disengage ButtonEvent is dropped before it reaches controls.
     ext = _ext_no_vehicle_bus()
     ret, ret_sp = structs.CarState(), structs.CarStateSP()
@@ -207,4 +184,4 @@ class TestCarStateExt(unittest.TestCase):
     ext.update_ext(ret, ret_sp, _parsers(scroll=1))
     types = [be.type for be in ret.buttonEvents]
     assert ButtonType.cancel in types            # base ACC-cancel preserved (regression guard)
-    assert ButtonType.gapAdjustCruise in types   # ext gap-adjust appended alongside
+    assert ButtonType.gapAdjustCruise not in types  # the gas+scroll combo is gone
