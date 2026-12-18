@@ -369,6 +369,7 @@ CM_ SG_ 785 scrollWheelPressed "captures either scroll wheel left, right or down
 CM_ SG_ 273 RCM_lateralAccel "Reports offset compensated lateral acceleration measured by the airbag ECU. Follows ISO axis convention that measurements are positive during left turns and negative during right turns.";
 CM_ SG_ 273 RCM_longitudinalAccel "Offset compensated longitudinal acceleration measured by the airbag ECU. ISO axis convention (positive during forward acceleration)";
 CM_ SG_ 273 RCM_verticalAccel "Offset compensated vertical acceleration measured by the airbag ECU. ISO axis convention (positive up)";
+CM_ SG_ 599 DI_accelPedalPressed "VTB: latches with the pedal at zero travel on a Model 3; not a gas signal, use DI_systemStatus DI_accelPedalPos";
 
 VAL_ 84 DI_ah_vehicleSpeedLimit 511 "SNA" ;
 VAL_ 545 VCFRONT_uiAudioLVState 1 "LV_ON" 2 "LV_GOING_DOWN" 3 "LV_FAULT" 0 "LV_OFF" ;
