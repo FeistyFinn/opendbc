@@ -79,7 +79,8 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
   def test_gas_pedal_rx_checked(self):
     # VTB: gas is the pedal position (DI_systemStatus DI_accelPedalPos), as upstream, RX checked in every Tesla RX table:
     # the rx hook reads only RX checked msgs. DI_speed bit 34 (DI_accelPedalPressed) latches with the pedal at zero
-    # travel and must not set gas, see opendbc/sunnypilot/car/tesla/tests/test_gas_pressed_lockstep.py
+    # travel and must not set gas, see opendbc/sunnypilot/car/tesla/tests/test_gas_pressed_lockstep.py. The packer drops an
+    # unknown signal name silently, so the bit is asserted on the built frame: the test cannot pass without setting it
     cfg = self.safety.safety_a.setup.current_safety_config
     checks = [cfg.rx_checks[i].msg for i in range(cfg.rx_checks_len)]
     gas = [msgs[0] for msgs in checks if msgs[0].addr == 0x118]
@@ -89,7 +90,9 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     for pressed_bit, position in itertools.product((0, 1), (0, 1)):
       with self.subTest(pressed_bit=pressed_bit, position=position):
         self._rx(self._user_gas_msg(position))
-        self._rx(self.packer.make_can_msg_safety("DI_speed", 0, {"DI_accelPedalPressed": pressed_bit}))
+        speed = self.packer.make_can_msg_safety("DI_speed", 0, {"DI_accelPedalPressed": pressed_bit})
+        self.assertEqual(pressed_bit, (speed.data[4] >> 2) & 1)
+        self._rx(speed)
         self.assertEqual(bool(position), self.safety.get_gas_pressed_prev())
 
   def setUp(self):

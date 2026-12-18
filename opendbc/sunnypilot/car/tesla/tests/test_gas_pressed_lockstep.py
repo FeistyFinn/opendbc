@@ -12,7 +12,8 @@ RX table.
 Both sides once read DI_speed (0x257) bit 34, DI_accelPedalPressed, instead. On a Model 3 that bit latches with the pedal
 at zero travel (for two minutes at a time), and the car itself never overrode cruise without pedal travel. Under openpilot
 longitudinal the phantom froze the long PID integrator in a fake gas override, reset the +accel ExcessiveActuation
-counter, and let a brake tap end MADS (both pedals pressed). DI_accelPedalPressed stays in the DBC, and nothing reads it.
+counter, and let a brake tap end MADS (both pedals pressed). DI_accelPedalPressed stays in the DBC: only the gas tests
+read it, to set bit 34, and each asserts the bit on the frame it builds (the packer drops an unknown signal silently).
 """
 import itertools
 import unittest
