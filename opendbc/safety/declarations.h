@@ -366,6 +366,10 @@ typedef struct {
   bool controls_allowed_lateral;
   bool heartbeat_engaged_mads;                 // MADS enabled, passed in heartbeat USB command
   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
+
+  // VTB: the Tesla MADS button has two sources, each with its own level; mads_button_press is their OR
+  bool tesla_mads_screen_pressed;  // UI_status2 touch points reached the configured count
+  bool tesla_mads_tilt_pressed;    // a right scroll-wheel tilt mapped to MADS is ON
 } SafetyState;
 
 typedef struct {
@@ -434,6 +438,9 @@ typedef struct {
 
   bool tesla_fsd_14;
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
+  // VTB: right scroll-wheel tilts mapped to MADS (VCLEFT_switchStatus, vehicle bus only)
+  bool tesla_mads_tilt_left;
+  bool tesla_mads_tilt_right;
 } SafetySetup;
 
 typedef struct {

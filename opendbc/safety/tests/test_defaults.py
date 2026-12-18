@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import itertools
 import unittest
 
 import opendbc.safety.tests.common as common
@@ -241,11 +242,16 @@ class TestSafetyConfigs(unittest.TestCase):
     # safety.h relies on these instead of checking them at runtime
     always_tx = (CarParams.SafetyModel.allOutput, CarParams.SafetyModel.elm327)  # tx_hook_copy whitelists everything
     libsafety = libsafety_py.libsafety  # loaded when the test runs, so a test runner can load its own build first
+    checked = set()  # (mode, addr) of every RX checked msg
     for mode in CarParams.SafetyModel.schema.enumerants.values():
+      libsafety.set_current_safety_param_sp(0)
       if libsafety.set_safety_hooks(mode, 0) != 0:
         continue
       configs = set()
-      for param in range(1 << 16):
+      # sunnypilot: the sunnypilot safety param picks Tesla's RX tables, so for Tesla it is swept too, with param 0
+      sp_sweep = range(1, 1 << 16) if mode == CarParams.SafetyModel.tesla else range(0)
+      for param, param_sp in itertools.chain(((param, 0) for param in range(1 << 16)), ((0, param_sp) for param_sp in sp_sweep)):
+        libsafety.set_current_safety_param_sp(param_sp)
         libsafety.set_safety_hooks(mode, param)
         hooks, cfg = libsafety.safety_a.setup.current_hooks, libsafety.safety_a.setup.current_safety_config
         self.assertTrue(cfg.rx_checks_len == 0 or hooks.rx != ffi.NULL)
@@ -254,6 +260,7 @@ class TestSafetyConfigs(unittest.TestCase):
           continue
         configs.add(cfg.rx_checks)
         for m in (m for i in range(cfg.rx_checks_len) for m in cfg.rx_checks[i].msg if m.addr != 0):
+          checked.add((mode, m.addr))
           if m.ignore_frequency_check:
             self.assertTrue(1 <= m.frequency < 10, f"{mode=} {m.addr=:#x}: frequency check only skipped below 10Hz")
           else:
@@ -262,6 +269,10 @@ class TestSafetyConfigs(unittest.TestCase):
           self.assertEqual(m.ignore_counter, m.max_counter == 0)
           self.assertTrue(m.ignore_counter or hooks.get_counter != ffi.NULL)
           self.assertTrue(m.ignore_quality_flag or hooks.get_quality_flag_valid != ffi.NULL)
+    libsafety.set_current_safety_param_sp(0)
+    # the Tesla tables only a sunnypilot safety param selects: the vehicle bus (UI_status2), and VTB's MADS-mapped
+    # scroll-wheel tilt (VCLEFT_switchStatus)
+    self.assertTrue({(CarParams.SafetyModel.tesla, 0x3DF), (CarParams.SafetyModel.tesla, 0x3C2)} <= checked)
 
 
 if __name__ == "__main__":
