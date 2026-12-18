@@ -38,3 +38,9 @@ class TeslaSafetyFlagsSP:
   MADS_SCREEN_BUTTON_3_FINGER = 2
   MADS_SCREEN_BUTTON_4_FINGER = 4
   MADS_SCREEN_BUTTON_5_FINGER = 8
+  # VTB DIVERGENCE from upstream: a right scroll-wheel tilt mapped to MADS is a second MADS button source (panda: the
+  # 0x3C2 RX check plus the tilt level OR-ed with the screen's). DELIBERATELY high bits: upstream's next allocations
+  # are 16 and 32, and this is a plain class, so a collision would be silent (pinned by test_values.py). The
+  # safetyParam is an Int16 on the openpilot side, so stay at or below 1 << 14.
+  MADS_TILT_LEFT = 0x1000
+  MADS_TILT_RIGHT = 0x2000
