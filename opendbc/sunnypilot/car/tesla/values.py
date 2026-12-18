@@ -22,6 +22,21 @@ class TeslaFlagsSP(IntFlag):
   # "do not reuse". That is superseded -- the port DELIBERATELY reclaims bit 4 for upstream's 3-finger
   # flag above, converging on upstream's 4/8/16 layout. Safe: TeslaFlagsSP is recomputed from params at
   # car init and never persisted, so the only cost is reading pre-2026-07-26 logs.
+  # VTB DIVERGENCE from upstream: the right scroll-wheel tilt flags. DELIBERATELY high bits: 32 and 64 are exactly what
+  # upstream allocates next, and an IntFlag member on a taken value silently becomes an alias of the other one (pinned
+  # by test_values.py). CarParamsSP.flags is a UInt32.
+  HAS_SWC_STATUS = 1 << 16  # VCLEFT_switchStatus (0x3C2, the steering wheel switches) is on the vehicle bus
+  TILT_LEFT_PERSONALITY = 1 << 17
+  TILT_LEFT_MADS = 1 << 18
+  TILT_RIGHT_PERSONALITY = 1 << 19
+  TILT_RIGHT_MADS = 1 << 20
+
+
+class ScrollTiltFunction:
+  """What a right scroll-wheel tilt does, per click (params TeslaRightScrollTiltLeft / TeslaRightScrollTiltRight)"""
+  OFF = 0
+  PERSONALITY = 1  # cycles the driving personality, as a gap adjust button
+  MADS = 2  # toggles MADS, as the panda's MADS button too
 
 
 class MadsScreenButtonType:

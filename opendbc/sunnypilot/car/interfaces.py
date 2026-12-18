@@ -25,7 +25,7 @@ from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuni
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
-from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
+from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, ScrollTiltFunction, TeslaFlagsSP, TeslaSafetyFlagsSP
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 
@@ -116,6 +116,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_custom_longitudinal_tuning(CI, CP, CP_SP, params_dict)
   _initialize_coop_steering(CP, CP_SP, params_dict)
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
+  _initialize_tesla_scroll_tilt(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
   _initialize_stop_and_go(CP, CP_SP, params_dict)
   _initialize_toyota(CP, CP_SP, params_dict)
@@ -159,6 +160,45 @@ def _initialize_tesla_mads_screen_button(CP: structs.CarParams, CP_SP: structs.C
       CP_SP.flags |= TeslaFlagsSP.MADS_SCREEN_BUTTON_5_FINGER.value
       CP_SP.safetyParam |= TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_5_FINGER
     # selection == MadsScreenButtonType.OFF: leave both clear -> panda holds the button UNAVAILABLE
+
+
+# VTB: the right scroll-wheel tilt, per click: (param, function when the param is absent, CP_SP.flags bit per function,
+# the panda's safetyParam bit for MADS)
+TESLA_SCROLL_TILT_CLICKS = (
+  ("TeslaRightScrollTiltLeft", ScrollTiltFunction.PERSONALITY,
+   TeslaFlagsSP.TILT_LEFT_PERSONALITY, TeslaFlagsSP.TILT_LEFT_MADS, TeslaSafetyFlagsSP.MADS_TILT_LEFT),
+  ("TeslaRightScrollTiltRight", ScrollTiltFunction.MADS,
+   TeslaFlagsSP.TILT_RIGHT_PERSONALITY, TeslaFlagsSP.TILT_RIGHT_MADS, TeslaSafetyFlagsSP.MADS_TILT_RIGHT),
+)
+
+
+def _scroll_tilt_function(params_dict: dict[str, str], param: str, default: int) -> int:
+  """The param's ordinal; its default when the param is absent, and OFF when it is unparsable or out of range"""
+  if param not in params_dict:
+    return default
+  try:
+    function = int(params_dict[param])
+  except (TypeError, ValueError):
+    return ScrollTiltFunction.OFF
+  return function if function in (ScrollTiltFunction.PERSONALITY, ScrollTiltFunction.MADS) else ScrollTiltFunction.OFF
+
+
+def _initialize_tesla_scroll_tilt(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
+                                  params_dict: dict[str, str]) -> None:
+  """VTB: maps each right scroll-wheel tilt click to its function. The openpilot flags (read by carstate_ext) and the
+  panda's MADS bits are set here together, from the same car start, so the two sides can never disagree on which
+  clicks are a MADS button: an openpilot MADS toggle the panda did not see is a controlsMismatchLateral storm. The tilt
+  is read from VCLEFT_switchStatus on the vehicle bus, so a car without it in its fingerprint gets no tilt function
+  (the panda would otherwise wait for a message that never comes and refuse controls)."""
+  if CP.brand != 'tesla' or not CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS or not CP_SP.flags & TeslaFlagsSP.HAS_SWC_STATUS:
+    return
+  for param, default, personality_flag, mads_flag, mads_safety_flag in TESLA_SCROLL_TILT_CLICKS:
+    function = _scroll_tilt_function(params_dict, param, default)
+    if function == ScrollTiltFunction.PERSONALITY:
+      CP_SP.flags |= personality_flag.value
+    elif function == ScrollTiltFunction.MADS:
+      CP_SP.flags |= mads_flag.value
+      CP_SP.safetyParam |= mads_safety_flag
 
 
 def _initialize_radar_tracks(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

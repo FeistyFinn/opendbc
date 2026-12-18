@@ -65,4 +65,9 @@ class CarInterface(CarInterfaceBase):
       ret.flags |= TeslaFlagsSP.HAS_VEHICLE_BUS.value
       ret.safetyParam |= TeslaSafetyFlagsSP.HAS_VEHICLE_BUS
 
+    # VTB: the steering wheel switches (VCLEFT_switchStatus) on the vehicle bus, which the right scroll-wheel tilt is read
+    # from. A tilt mapped to MADS makes the panda RX check 0x3C2, so it must never be mapped on a car that does not send it
+    if 0x3C2 in fingerprint[1]:
+      ret.flags |= TeslaFlagsSP.HAS_SWC_STATUS.value
+
     return ret
