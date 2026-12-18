@@ -6,6 +6,7 @@ import opendbc.safety.tests.common as common
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.safety.tests.libsafety.libsafety_py import ffi
+from opendbc.sunnypilot.car.tesla.values import TeslaSafetyFlagsSP
 
 
 class TestDefaultRxHookBase(common.SafetyTest):
@@ -243,13 +244,18 @@ class TestSafetyConfigs(unittest.TestCase):
     always_tx = (CarParams.SafetyModel.allOutput, CarParams.SafetyModel.elm327)  # tx_hook_copy whitelists everything
     libsafety = libsafety_py.libsafety  # loaded when the test runs, so a test runner can load its own build first
     checked = set()  # (mode, addr) of every RX checked msg
+    # VTB: the sunnypilot safety param picks Tesla's RX tables, so for Tesla (with param 0) it is swept too: every
+    # combination of its known bits (single bits, see opendbc/sunnypilot/car/tesla/tests/test_values.py), then all the
+    # other bits, alone and with every known one
+    tesla_sp_bits = [bit for name, bit in vars(TeslaSafetyFlagsSP).items() if not name.startswith("_")]
+    tesla_sp_sweep = [sum(bits) for n in range(1, len(tesla_sp_bits) + 1) for bits in itertools.combinations(tesla_sp_bits, n)]
+    tesla_sp_sweep += [0xFFFF & ~sum(tesla_sp_bits), 0xFFFF]
     for mode in CarParams.SafetyModel.schema.enumerants.values():
       libsafety.set_current_safety_param_sp(0)
       if libsafety.set_safety_hooks(mode, 0) != 0:
         continue
       configs = set()
-      # sunnypilot: the sunnypilot safety param picks Tesla's RX tables, so for Tesla it is swept too, with param 0
-      sp_sweep = range(1, 1 << 16) if mode == CarParams.SafetyModel.tesla else range(0)
+      sp_sweep = tesla_sp_sweep if mode == CarParams.SafetyModel.tesla else []
       for param, param_sp in itertools.chain(((param, 0) for param in range(1 << 16)), ((0, param_sp) for param_sp in sp_sweep)):
         libsafety.set_current_safety_param_sp(param_sp)
         libsafety.set_safety_hooks(mode, param)
@@ -270,9 +276,10 @@ class TestSafetyConfigs(unittest.TestCase):
           self.assertTrue(m.ignore_counter or hooks.get_counter != ffi.NULL)
           self.assertTrue(m.ignore_quality_flag or hooks.get_quality_flag_valid != ffi.NULL)
     libsafety.set_current_safety_param_sp(0)
-    # the Tesla tables only a sunnypilot safety param selects: the vehicle bus (UI_status2), and VTB's MADS-mapped
-    # scroll-wheel tilt (VCLEFT_switchStatus)
-    self.assertTrue({(CarParams.SafetyModel.tesla, 0x3DF), (CarParams.SafetyModel.tesla, 0x3C2)} <= checked)
+    # VTB: the sweep reached the Tesla tables only the sunnypilot safety param selects: sunnypilot's vehicle bus one
+    # (UI_status2), and VTB's MADS-mapped scroll-wheel tilt one (VCLEFT_switchStatus)
+    self.assertTrue((CarParams.SafetyModel.tesla, 0x3DF) in checked)
+    self.assertTrue((CarParams.SafetyModel.tesla, 0x3C2) in checked)
 
 
 if __name__ == "__main__":
