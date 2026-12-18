@@ -25,6 +25,7 @@ from opendbc.car.structs import CarParams
 from opendbc.car.tesla.carstate import CarState
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.values import CAR, DBC
+from opendbc.safety.tests.common import state_buffer
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 from opendbc.sunnypilot.car.tesla.carstate_ext import CarStateExt
@@ -119,8 +120,7 @@ class Lockstep:
     self.edges = self.lkas = self.gap = 0
     self.last: structs.CarState | None = None
     # card's parsers run before pandad sets the panda's Tesla mode, which waits for the car start's CarParams: the first
-    # update has no frame the panda saw. It matters without a tilt, where carstate_ext only adds UI_status2 to its parser
-    # (lazily) on its first update, and the frames of that update are dropped
+    # update has no frame the panda saw
     self.update([])
 
   def update(self, frames: list[Frame], panda_order: list[Frame] | None = None) -> tuple[int, int]:
@@ -148,10 +148,15 @@ class Lockstep:
 
 class TestScrollTiltLockstep(unittest.TestCase):
   def setUp(self):
+    # libsafety is one process-global panda, reused by the next test in this worker: init_tests turns its MADS system
+    # back off (set_safety_hooks carries it over, and Lockstep turns it on) and resets the MADS button state
+    self.addCleanup(libsafety_py.libsafety.init_tests)
     self.addCleanup(libsafety_py.libsafety.set_current_safety_param_sp, 0)
 
   def tearDown(self):
+    # as common.SafetyTestBase: no redundancy fault, and the two copies of the safety state still agree byte for byte
     self.assertFalse(libsafety_py.libsafety.safety_redundancy_fault)
+    self.assertEqual(state_buffer("safety_a")[:], state_buffer("safety_b")[:])
 
   def assert_lockstep(self, car: Lockstep, updates: list[list[Frame]], rng: random.Random | None = None, msg=""):
     for k, frames in enumerate(updates):

@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 from opendbc.car import Bus, structs
 from opendbc.can import CANDefine, CANPacker
-from opendbc.car.tesla.values import CAR
+from opendbc.can.parser import CANParser
+from opendbc.car.tesla.values import CANBUS, CAR, DBC
 from opendbc.sunnypilot.car.tesla.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.tesla.values import ScrollTiltFunction, TeslaFlagsSP
 
@@ -259,23 +260,33 @@ class TestScrollTilt(unittest.TestCase):
         self.assertEqual((left, right), (ext.tilt_left_function, ext.tilt_right_function))
 
   def test_parser_registers_switch_status_only_with_a_tilt(self):
-    """No tilt flag: the vehicle-bus parser is built exactly as before. With one, VCLEFT_switchStatus is registered up
-    front (only `vl` adds a message lazily) with ignore_alive, since the panda is the liveness authority for it, and
-    UI_status2 too, exactly as `vl` would add it (alive-checked, rate learned), so its first frames are not dropped"""
+    """UI_status2 is registered up front on every vehicle-bus car (only `vl` adds a message lazily), exactly as `vl`
+    would add it (alive-checked, rate learned), so its first frames are not dropped. VCLEFT_switchStatus is registered
+    only with a tilt mapped, with ignore_alive, since the panda is the liveness authority for it"""
     CP = structs.CarParams()
     CP.carFingerprint = CAR.TESLA_MODEL_3
     self.assertEqual({}, CarStateExt.get_parser(CP, _car_params_sp(MADS, MADS, vehicle_bus=False)))
+    lazy = CANParser(DBC[CAR.TESLA_MODEL_3][Bus.adas], [], CANBUS.vehicle)
+    lazy.vl["UI_status2"]  # what a lazy registration builds
     for fingers in (0, 5):
-      parser = CarStateExt.get_parser(CP, _car_params_sp(fingers=fingers))[Bus.adas]
-      self.assertEqual(({}, set()), (parser.message_states, parser.addresses))
+      with self.subTest(fingers=fingers):
+        parser = CarStateExt.get_parser(CP, _car_params_sp(fingers=fingers))[Bus.adas]
+        self.assertEqual({0x3DF}, parser.addresses)
+        self.assertEqual(lazy.message_states[0x3DF], parser.message_states[0x3DF])
     for left, right in ((PERSONALITY, ScrollTiltFunction.OFF), (ScrollTiltFunction.OFF, MADS), (MADS, PERSONALITY)):
       with self.subTest(left=left, right=right):
         parser = CarStateExt.get_parser(CP, _car_params_sp(left, right))[Bus.adas]
         self.assertEqual({0x3C2, 0x3DF}, parser.addresses)
         self.assertTrue(parser.message_states[0x3C2].ignore_alive)
-        lazy = CarStateExt.get_parser(CP, _car_params_sp(fingers=5))[Bus.adas]
-        lazy.vl["UI_status2"]  # the lazy registration carstate_ext relies on without a tilt
         self.assertEqual(lazy.message_states[0x3DF], parser.message_states[0x3DF])
+
+  def test_first_update_screen_press_is_not_dropped(self):
+    """A screen press in the parser's very first update is an edge the panda sees, so openpilot must raise its lkas
+    event too, with or without a tilt mapped. A lazily added UI_status2 would miss that update's frames"""
+    for left, right in ((ScrollTiltFunction.OFF, ScrollTiltFunction.OFF), (PERSONALITY, MADS)):
+      with self.subTest(left=left, right=right):
+        car = _TiltCar(left, right, fingers=5)
+        self.assertEqual(LKAS, car.update(_touch(5)))
 
   def test_missing_switch_status_is_no_can_error(self):
     """0x3C2 never arriving raises no openpilot canError (NaN = ignore_alive), unlike a message the parser checks"""

@@ -969,7 +969,9 @@ class TestTeslaVehicleBusTiltSafety(TestTeslaVehicleBusSafety):
       self.assertEqual(-1, self.safety.get_mads_button_press())
 
   def test_tilt_lag_exits_controls(self):
-    """0x3C2 is a 20 Hz RX check: missing for over 1 s, the panda exits controls, longitudinal and lateral"""
+    """0x3C2 is a 20 Hz RX check: missing for over 1 s, the panda exits controls, longitudinal and lateral. Not a
+    duplicate of the common test_rx_lagging, which covers this check too but asserts only controls_allowed: this test's
+    value is the controls_allowed_lateral assertion (the lag must also exit MADS lateral control)"""
     stale = self._rx_check_addrs().index(0x3C2)
     for age, allowed in ((1000000, True), (1000001, False)):
       with self.subTest(age=age):

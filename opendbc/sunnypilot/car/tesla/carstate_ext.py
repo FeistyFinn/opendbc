@@ -106,8 +106,21 @@ class CarStateExt:
     so a UI_status2 (0x3DF) and a VCLEFT_switchStatus (0x3C2) frame inside one ~10 ms update may reach the panda in
     either order. While the screen level stays low for the whole update, the panda's button is the tilt level, whose
     frames are in order: one event per rising edge. Otherwise at most one event, and only when both levels were low when
-    the update started: then the panda's button rose inside the update, in any order. What remains is a frame the panda
-    saw and openpilot never received (a USB overflow drops frames on openpilot's side only)."""
+    the update started: then the panda's button rose inside the update, in any order.
+
+    What remains, each an lkas event the panda may have had no edge for:
+    - a frame the panda saw and openpilot never received (a USB overflow drops frames on openpilot's side only).
+    - a 0x3C2 frame that is not 8 bytes: the panda's RX check matches the length and drops it, the CANParser does not.
+      The car start maps no tilt unless the fingerprint saw an 8-byte 0x3C2 (HAS_SWC_STATUS), so this needs a car whose
+      0x3C2 changes length mid-drive: never seen (the DBC length is 8, and so is every recorded frame).
+    - a press in the startup window: selfdrived's MADS acts on lkas as soon as selfdrived is initialized, which is before
+      card writes ControlsReady, and pandad sets the panda's Tesla mode (which starts the button at UNAVAILABLE) on its
+      next 10 Hz pass after that, so a press whose every ON frame falls in those ~10-120 ms toggles openpilot's MADS
+      only. selfdrived also ignores a safety model mismatch for its first 10 s, so nothing refuses that entry. MADS then
+      goes active with the panda refusing lateral (controlsMismatchLateral after 200 frames; the panda still blocks
+      every steering command). A press still held when the Tesla mode starts is caught: PRESSED against UNAVAILABLE is
+      a rising edge. Not specific to the tilt (the screen gesture and other brands' MADS buttons share it), but the
+      default tilt right = MADS makes it reachable without opting in."""
     touch_points = int(cp_adas.vl["UI_status2"]["UI_activeTouchPoints"])
     gesture_events = self.mads_gesture_button_events(touch_points)  # keeps the gesture's arming even when suppressed
 
@@ -204,13 +217,14 @@ class CarStateExt:
     messages = {}
 
     if CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS:
-      vehicle_messages = []
+      # VTB: read through `vl_all`, so registered up front (only `vl` adds a message lazily, and a lazily added one misses
+      # the frames of the update that adds it: a screen press there would be an edge the panda saw and openpilot did
+      # not). UI_status2 at 0 Hz is what a lazily added message gets: its rate is learned and it stays alive-checked
+      vehicle_messages: list[tuple[str, float]] = [("UI_status2", 0)]
       if CP_SP.flags & TILT_FLAGS:
-        # VTB: both read through `vl_all`, so registered up front (only `vl` adds a message lazily, and a lazily added one
-        # misses the frames of the update that adds it). UI_status2 at 0 Hz is what a lazily added message gets: its rate
-        # is learned and it stays alive-checked. VCLEFT_switchStatus at NaN = ignore_alive: a missing 0x3C2 raises no
-        # openpilot canError, since the panda, which RX checks it while a tilt is mapped to MADS, is the liveness authority
-        vehicle_messages += [("UI_status2", 0), ("VCLEFT_switchStatus", float('nan'))]
+        # VCLEFT_switchStatus at NaN = ignore_alive: a missing 0x3C2 raises no openpilot canError, since the panda, which
+        # RX checks it while a tilt is mapped to MADS, is the liveness authority
+        vehicle_messages.append(("VCLEFT_switchStatus", float('nan')))
       messages[Bus.adas] = CANParser(DBC[CP.carFingerprint][Bus.adas], vehicle_messages, CANBUS.vehicle)
 
     return messages
