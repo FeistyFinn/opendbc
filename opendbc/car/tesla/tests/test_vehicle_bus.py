@@ -29,6 +29,20 @@ class TestTeslaVehicleBusFingerprint(unittest.TestCase):
           # the switch status alone sets nothing for the panda: a tilt mapped to MADS does, at car start
           self.assertEqual(TeslaSafetyFlagsSP.HAS_VEHICLE_BUS if 0x3DF in vehicle_bus_addrs else 0, CP_SP.safetyParam)
 
+  def test_switch_status_must_be_8_bytes(self):
+    """The panda's 0x3C2 RX check (TESLA_SWC_ADDR_CHECK) matches the length too: a switch status of any other length
+    would never satisfy it, and a tilt mapped to MADS would then lock out controls for the whole drive. So only an
+    8-byte 0x3C2 (the DBC length) counts"""
+    for length in (0, 1, 7, 9, 64):
+      with self.subTest(length=length):
+        fingerprint = gen_empty_fingerprint()
+        fingerprint[1][0x3DF] = 8
+        fingerprint[1][0x3C2] = length
+        CP = CarInterface.get_params(CAR.TESLA_MODEL_3, fingerprint, [], False, False, False)
+        CP_SP = CarInterface.get_params_sp(CP, CAR.TESLA_MODEL_3, fingerprint, [], False, False, False)
+        self.assertTrue(CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS)
+        self.assertFalse(CP_SP.flags & TeslaFlagsSP.HAS_SWC_STATUS)
+
 
 if __name__ == "__main__":
   unittest.main()

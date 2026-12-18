@@ -10,6 +10,7 @@ import unittest
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.values import CAR
+from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.sunnypilot.car.interfaces import _initialize_tesla_mads_screen_button, _initialize_tesla_scroll_tilt, setup_interfaces
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, ScrollTiltFunction, TeslaFlagsSP, TeslaSafetyFlagsSP
 
@@ -87,6 +88,22 @@ class TestTeslaScrollTiltInit(unittest.TestCase):
         self.assertEqual((0, 0), _tilt(params, flags=flags))
     self.assertEqual((0, 0), _tilt(params, brand="toyota"))
 
+  def test_mads_off_maps_no_click_to_mads(self):
+    """With MADS off a MADS click gets no function on either side (no flag, no panda bit, so no 0x3C2 RX check for a
+    button that does nothing); a personality click keeps its function. Absent, Mads is on, its default"""
+    for mads in (False, 0, "0", "False", "false"):
+      for left, right in itertools.product(FUNCTIONS, repeat=2):
+        with self.subTest(mads=mads, left=left, right=right):
+          off_if_mads = [ScrollTiltFunction.OFF if f == ScrollTiltFunction.MADS else f for f in (left, right)]
+          self.assertEqual(_expected(*off_if_mads), _tilt({"TeslaRightScrollTiltLeft": left, "TeslaRightScrollTiltRight": right, "Mads": mads}))
+      with self.subTest(mads=mads, params="defaults"):
+        self.assertEqual(_expected(ScrollTiltFunction.PERSONALITY, ScrollTiltFunction.OFF), _tilt({"Mads": mads}))
+    for mads in (True, 1, "1", "True"):
+      with self.subTest(mads=mads):
+        self.assertEqual(_expected(ScrollTiltFunction.MADS, ScrollTiltFunction.MADS),
+                         _tilt({"TeslaRightScrollTiltLeft": 2, "TeslaRightScrollTiltRight": 2, "Mads": mads}))
+    self.assertEqual(_expected(ScrollTiltFunction.PERSONALITY, ScrollTiltFunction.MADS), _tilt({}))
+
   def test_keeps_the_other_bits(self):
     """The tilt bits are OR-ed in: the vehicle bus and screen button bits set before stay"""
     other_flags = TeslaFlagsSP.HAS_VEHICLE_BUS | TeslaFlagsSP.HAS_SWC_STATUS | TeslaFlagsSP.MADS_SCREEN_BUTTON_5_FINGER | TeslaFlagsSP.COOP_STEERING
@@ -152,6 +169,32 @@ class TestTeslaCarStartFlags(unittest.TestCase):
     CP_SP = self._car_start((0x3C2,), params)  # the switch status alone is not the vehicle bus
     self.assertEqual(TeslaFlagsSP.HAS_SWC_STATUS, CP_SP.flags)
     self.assertEqual(0, CP_SP.safetyParam)
+
+  def _panda_rx_check_addrs(self, CP, CP_SP) -> list[int]:
+    """The RX checks the panda's Tesla mode installs from this car start, as pandad sets it up"""
+    safety = libsafety_py.libsafety
+    self.addCleanup(safety.init_tests)
+    self.addCleanup(safety.set_current_safety_param_sp, 0)
+    safety.set_current_safety_param_sp(CP_SP.safetyParam)
+    self.assertEqual(0, safety.set_safety_hooks(structs.CarParams.SafetyModel.tesla, CP.safetyConfigs[0].safetyParam))
+    cfg = safety.safety_a.setup.current_safety_config
+    return [cfg.rx_checks[i].msg[0].addr for i in range(cfg.rx_checks_len)]
+
+  def test_mads_off_arms_no_switch_status_check(self):
+    """The default tilt right = MADS on a car with MADS off: no MADS click on either side, so the panda installs the
+    plain vehicle-bus RX checks, without 0x3C2. With MADS on, the same car start checks 0x3C2"""
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[1][0x3DF] = fingerprint[1][0x3C2] = 8
+    for mads, checked in ((False, False), (True, True)):
+      with self.subTest(mads=mads):
+        CP = CarInterface.get_params(CAR.TESLA_MODEL_3, fingerprint, [], False, False, False)
+        CP_SP = CarInterface.get_params_sp(CP, CAR.TESLA_MODEL_3, fingerprint, [], False, False, False)
+        # openpilot passes the Mads param as a bool: str() of it is what _initialize_tesla_scroll_tilt reads
+        setup_interfaces(CarInterface, CP, CP_SP, [{"Mads": str(mads)}, {"TeslaRightScrollTiltLeft": "1"}, {"TeslaRightScrollTiltRight": "2"}])
+        self.assertEqual(checked, bool(CP_SP.flags & TeslaFlagsSP.TILT_RIGHT_MADS))
+        self.assertTrue(CP_SP.flags & TeslaFlagsSP.TILT_LEFT_PERSONALITY)
+        addrs = self._panda_rx_check_addrs(CP, CP_SP)
+        self.assertEqual((True, checked), (0x3DF in addrs, 0x3C2 in addrs))
 
 
 if __name__ == "__main__":
