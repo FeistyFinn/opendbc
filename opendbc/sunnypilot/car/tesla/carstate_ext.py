@@ -6,7 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 from enum import StrEnum
 
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, structs
 from opendbc.can import CANDefine
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
@@ -14,8 +14,6 @@ from opendbc.car.tesla.values import DBC, CANBUS
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
-
-_GAP_ADJUST_BUTTON = {1: ButtonType.gapAdjustCruise}  # DAS "Gap adjust button" map; hoisted out of the per-frame update()
 
 
 class CarStateExt:
@@ -38,8 +36,6 @@ class CarStateExt:
       self.mads_screen_button_fingers = 4
     elif CP_SP.flags & TeslaFlagsSP.MADS_SCREEN_BUTTON_5_FINGER:
       self.mads_screen_button_fingers = 5
-
-    self.gas_combo_prev = False  # rising-edge tracking for the gas+scroll gap-adjust combo
 
   def mads_gesture_button_events(self, touch_points: int) -> list[structs.CarState.ButtonEvent]:
     """One lkas toggle per deliberate N-finger screen gesture, with hysteresis to reject touch-count
@@ -83,12 +79,6 @@ class CarStateExt:
         ret_sp.speedLimit = speed_limit * CV.MPH_TO_MS
 
     ret.genericToggle = cp_party.vl["UI_warning"]["scrollWheelPressed"] != 0
-
-    # gas + scroll-wheel press combo -> gap/personality adjust (implements the DAS "Gap adjust button").
-    # Scroll is on the party bus, so this is independent of the deprecated vehicle-bus infotainment path.
-    gas_combo = ret.gasPressed and ret.genericToggle and ret.cruiseState.enabled
-    button_events += create_button_events(int(gas_combo), int(self.gas_combo_prev), _GAP_ADJUST_BUTTON)
-    self.gas_combo_prev = gas_combo
 
     # APPEND to the base carstate's events (it already set ret.buttonEvents, e.g. the ACC cancel on
     # DAS_accState->13, before calling us) -- never clobber, or the stock cancel/disengage path is lost.
