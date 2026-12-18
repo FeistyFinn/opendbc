@@ -76,6 +76,22 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     self.safety.set_gas_pressed_prev(True)
     self.assertFalse(self.safety.get_longitudinal_allowed())
 
+  def test_gas_pedal_rx_checked(self):
+    # VTB: gas is the pedal position (DI_systemStatus DI_accelPedalPos), as upstream, RX checked in every Tesla RX table:
+    # the rx hook reads only RX checked msgs. DI_speed bit 34 (DI_accelPedalPressed) latches with the pedal at zero
+    # travel and must not set gas, see opendbc/sunnypilot/car/tesla/tests/test_gas_pressed_lockstep.py
+    cfg = self.safety.safety_a.setup.current_safety_config
+    checks = [cfg.rx_checks[i].msg for i in range(cfg.rx_checks_len)]
+    gas = [msgs[0] for msgs in checks if msgs[0].addr == 0x118]
+    self.assertEqual(1, len(gas))
+    self.assertEqual((0x118, 0, 8, 100, 15), (gas[0].addr, gas[0].bus, gas[0].len, gas[0].frequency, gas[0].max_counter))
+    self.assertFalse(gas[0].ignore_checksum or gas[0].ignore_counter or gas[0].ignore_frequency_check)
+    for pressed_bit, position in itertools.product((0, 1), (0, 1)):
+      with self.subTest(pressed_bit=pressed_bit, position=position):
+        self._rx(self._user_gas_msg(position))
+        self._rx(self.packer.make_can_msg_safety("DI_speed", 0, {"DI_accelPedalPressed": pressed_bit}))
+        self.assertEqual(bool(position), self.safety.get_gas_pressed_prev())
+
   def setUp(self):
     super().setUp()
     self.VM = VehicleModel(get_safety_CP())
@@ -127,8 +143,8 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     return self.packer.make_can_msg_safety("ESP_B", 0, values)
 
   def _user_gas_msg(self, gas):
-    values = {"DI_accelPedalPressed": gas > 0}
-    return self.packer.make_can_msg_safety("DI_speed", 0, values)
+    values = {"DI_accelPedalPos": gas}
+    return self.packer.make_can_msg_safety("DI_systemStatus", 0, values)
 
   def _pcm_status_msg(self, enable, autopark_state=0):
     values = {
@@ -796,7 +812,7 @@ class TestTeslaVehicleBusTiltSafety(TestTeslaVehicleBusSafety):
   # default) would let a test pass on a panda that never reads the switch
   SNA, OFF, ON, FAULT = 0, 1, 2, 3
   TILT_FLAGS = {"left": TeslaSafetyFlagsSP.MADS_TILT_LEFT, "right": TeslaSafetyFlagsSP.MADS_TILT_RIGHT}
-  COMMON_RX_ADDRS = [0x2b9, 0x488, 0x257, 0x155, 0x370, 0x145, 0x286, 0x311]
+  COMMON_RX_ADDRS = [0x2b9, 0x488, 0x257, 0x155, 0x370, 0x118, 0x145, 0x286, 0x311]
 
   # signal values of the 0x3C2 frame _rx_check_msg builds by default, see test_rx_reads_only_signal_bits
   _swc_rx_check_values: dict | None = None
