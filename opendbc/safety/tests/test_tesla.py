@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
+import itertools
 import unittest
 import numpy as np
 
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.tesla.teslacan import get_steer_ctrl_type
-from opendbc.car.tesla.values import CarControllerParams, TeslaSafetyFlags, TeslaFlags, CANBUS
+from opendbc.car.tesla.values import CANBUS, CarControllerParams, STEER_DISENGAGE_THRESHOLD, TeslaSafetyFlags, TeslaFlags
 from opendbc.car.tesla.carcontroller import get_safety_CP
 from opendbc.car.structs import CarParams
 from opendbc.car.vehicle_model import VehicleModel
@@ -56,6 +57,44 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
   def _get_steer_cmd_angle_max(self, speed):
     return get_max_angle_vm(max(speed, 1), self.VM, CarControllerParams)
 
+  def test_no_disengage_on_gas(self):
+    # Tesla keeps longitudinal actuation available during gas override (cooperative driving),
+    # unlike the base behavior which blocks longitudinal while the gas pedal is pressed.
+    self._rx(self._user_gas_msg(0))
+    self.safety.set_controls_allowed(True)
+    self._rx(self._user_gas_msg(self.GAS_PRESSED_THRESHOLD + 1))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_longitudinal_allowed())
+
+  def test_longitudinal_allowed_on_gas_reset_on_mode_change(self):
+    # the opt-in is safety mode state: setting any other safety mode resets it, so it never leaks past Tesla
+    self.safety.set_controls_allowed(True)
+    self.safety.set_gas_pressed_prev(True)
+    self.assertTrue(self.safety.get_longitudinal_allowed())
+    self.safety.set_safety_hooks(CarParams.SafetyModel.toyota, 0)
+    self.safety.set_controls_allowed(True)
+    self.safety.set_gas_pressed_prev(True)
+    self.assertFalse(self.safety.get_longitudinal_allowed())
+
+  def test_gas_pedal_rx_checked(self):
+    # VTB: gas is the pedal position (DI_systemStatus DI_accelPedalPos), as upstream, RX checked in every Tesla RX table:
+    # the rx hook reads only RX checked msgs. DI_speed bit 34 (DI_accelPedalPressed) latches with the pedal at zero
+    # travel and must not set gas, see opendbc/sunnypilot/car/tesla/tests/test_gas_pressed_lockstep.py. The packer drops an
+    # unknown signal name silently, so the bit is asserted on the built frame: the test cannot pass without setting it
+    cfg = self.safety.safety_a.setup.current_safety_config
+    checks = [cfg.rx_checks[i].msg for i in range(cfg.rx_checks_len)]
+    gas = [msgs[0] for msgs in checks if msgs[0].addr == 0x118]
+    self.assertEqual(1, len(gas))
+    self.assertEqual((0x118, 0, 8, 100, 15), (gas[0].addr, gas[0].bus, gas[0].len, gas[0].frequency, gas[0].max_counter))
+    self.assertFalse(gas[0].ignore_checksum or gas[0].ignore_counter or gas[0].ignore_frequency_check)
+    for pressed_bit, position in itertools.product((0, 1), (0, 1)):
+      with self.subTest(pressed_bit=pressed_bit, position=position):
+        self._rx(self._user_gas_msg(position))
+        speed = self.packer.make_can_msg_safety("DI_speed", 0, {"DI_accelPedalPressed": pressed_bit})
+        self.assertEqual(pressed_bit, (speed.data[4] >> 2) & 1)
+        self._rx(speed)
+        self.assertEqual(bool(position), self.safety.get_gas_pressed_prev())
+
   def setUp(self):
     super().setUp()
     self.VM = VehicleModel(get_safety_CP())
@@ -77,8 +116,10 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
       self.__class__.cnt_angle_cmd += 1
     return self.packer.make_can_msg_safety("DAS_steeringControl", bus, values)
 
-  def _angle_meas_msg(self, angle: float, hands_on_level: int = 0, eac_status: int = 1, eac_error_code: int = 0):
+  def _angle_meas_msg(self, angle: float, hands_on_level: int = 0, eac_status: int = 1, eac_error_code: int = 0,
+                      torsion_bar_torque: float = 0.0):
     values = {"EPAS3S_internalSAS": angle, "EPAS3S_handsOnLevel": hands_on_level,
+              "EPAS3S_torsionBarTorque": torsion_bar_torque,
               "EPAS3S_eacStatus": eac_status, "EPAS3S_eacErrorCode": eac_error_code}
     return self.packer.make_can_msg_safety("EPAS3S_sysStatus", 0, values)
 
@@ -179,6 +220,24 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
       self._rx(self.packer.make_can_msg_safety("DI_state", 0, {"DI_cruiseState": state}))
       self.assertEqual(state in (2, 3, 4, 6, 7), self.safety.get_controls_allowed())
 
+  def test_steering_wheel_torque_disengage(self):
+    for torsion_bar_torque, should_disengage in (
+      (-STEER_DISENGAGE_THRESHOLD - 0.01, True),
+      (-STEER_DISENGAGE_THRESHOLD, False),
+      (STEER_DISENGAGE_THRESHOLD, False),
+      (STEER_DISENGAGE_THRESHOLD + 0.01, True),
+    ):
+      self.safety.set_controls_allowed(True)
+
+      self.assertTrue(self._rx(self._angle_meas_msg(0, torsion_bar_torque=torsion_bar_torque)))
+      self.assertNotEqual(should_disengage, self.safety.get_controls_allowed())
+      self.assertEqual(should_disengage, self.safety.get_steering_disengage_prev())
+
+      # Should not recover
+      self.assertTrue(self._rx(self._angle_meas_msg(0)))
+      self.assertNotEqual(should_disengage, self.safety.get_controls_allowed())
+      self.assertFalse(self.safety.get_steering_disengage_prev())
+
   def test_autopark_summon_while_enabled(self):
     # We should not respect Autopark that activates while controls are allowed
     self._rx(self._pcm_status_msg(True, 0))
@@ -224,14 +283,13 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     self.safety.set_controls_allowed(True)
     for steer_control_type in range(8):
       should_tx = steer_control_type in (self.steer_control_types["NONE"],
-                                         self.steer_control_types["ANGLE_CONTROL"],
-                                         self.steer_control_types["LANE_KEEP_ASSIST"])
+                                         self.steer_control_types["ANGLE_CONTROL"])
       self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(0, state=steer_control_type)))
 
   def test_stock_lkas_passthrough(self):
     # TODO: make these generic passthrough tests
     no_lkas_msg = self._angle_cmd_msg(0, state=False)
-    no_lkas_msg_cam = self._angle_cmd_msg(0, state=True, bus=2)
+    no_lkas_msg_cam = self._angle_cmd_msg(0, state=self.steer_control_types['NONE'], bus=2)
     lkas_msg_cam = self._angle_cmd_msg(0, state=self.steer_control_types['LANE_KEEP_ASSIST'], bus=2)
 
     # stock system sends no LKAS -> no forwarding, and OP is allowed to TX
@@ -253,6 +311,16 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
       self.assertEqual(1, self._rx(lkas_msg_cam))
       engaged = controls_allowed or controls_allowed_lateral
       self.assertEqual(-1 if engaged else 0, self.safety.safety_fwd_hook(2, lkas_msg_cam.addr))
+
+  def test_stock_steering_control_any_type_latches(self):
+    # VTB: any car-initiated steering (DAS_steeringControlType other than NONE) latches while disengaged, not only LKAS
+    for steer_control_type in range(8):
+      self.setUp()
+      msg_cam = self.packer.make_can_msg_safety("DAS_steeringControl", 2, {"DAS_steeringControlType": steer_control_type})
+      self.assertEqual(1, self._rx(msg_cam))
+      latched = steer_control_type != self.steer_control_types["NONE"]
+      self.assertEqual(0 if latched else -1, self.safety.safety_fwd_hook(2, MSG_DAS_steeringControl), steer_control_type)
+      self.assertEqual(not latched, self._tx(self._angle_cmd_msg(0, state=False)), steer_control_type)
 
   # Tesla uses get_max_angle_delta_vm and get_max_angle_vm for real lateral accel and jerk limits
   # TODO: integrate this into AngleSteeringSafetyTest
@@ -417,15 +485,155 @@ class TestTeslaFSD14LongitudinalSafety(TestTeslaLongitudinalSafety):
   SAFETY_PARAM = TeslaSafetyFlags.LONG_CONTROL | TeslaSafetyFlags.FSD_14
 
 
-class TestTeslaIgnition(common.CanIgnitionSafetyTest):
+class TestTeslaGearIgnition(common.CanIgnitionSafetyTest):
+  # VTB: DI_gear (0x118) drives ignition, not upstream's VCFRONT_vehiclePowerState (0x221), which reads DRIVE while in
+  # Park and would undo go-offroad-on-Park. Never bind 0x221 to ignition here.
+  DBC = TESLA_DBC
+  IGNITION_VALUES = range(1, 5)  # DI_GEAR_P, DI_GEAR_R, DI_GEAR_N, DI_GEAR_D
+  IGNITION_ON_VALUES = {2, 3, 4}  # R, N, D; P turns ignition off since init_tests leaves the seatbelt unlatched
+  IGNITION_COUNTER_MOD = 16
+
+  def _ignition_msg(self, value, counter=None, bus=0):
+    return self.packer.make_can_msg_safety("DI_systemStatus", bus, {"DI_systemStatusCounter": counter, "DI_gear": value})
+
+  def _gear_msg(self, counter, gear):
+    return self._ignition_msg(gear, counter)
+
+  def _ui_msg(self, counter, buckled, door_open, bus=0):
+    return self.packer.make_can_msg_safety("UI_warning", bus,
+                                           {"UI_warningCounter": counter,
+                                            "buckleStatus": 1 if buckled else 0,
+                                            "anyDoorOpen": 1 if door_open else 0})
+
+  def _park_ignition(self, *ui_msgs) -> bool:
+    # ignition in Park after D, with the seatbelt and door state that the UI_warning msgs leave behind
+    for msg in ui_msgs:
+      self.safety.ignition_can_hook(msg)
+    self._send_first(4, 0)
+    self.assertTrue(self._send(4, 1))
+    return self._send(1, 2)
+
+  def test_ignition_held_on_invalid_gear(self):
+    # DI_GEAR_INVALID (0), the undefined 5 and 6 and DI_GEAR_SNA (7) are read, but hold ignition where it was
+    for prev, value in itertools.product((self._on, self._off), (0, 5, 6, 7)):
+      self.safety.init_tests()
+      self._send_first(prev, 0)
+      ignition = self._send(prev, 1)
+      self.assertEqual(prev in self.IGNITION_ON_VALUES, ignition)
+      self.assertEqual(ignition, self._send(value, 2), (prev, value))
+      self.assertEqual(ignition, self._send(value, 3), (prev, value))
+
+  def test_ui_warning_first_msg_not_read(self):
+    # like the ignition msgs, the first UI_warning after init has no counter to follow
+    for counter in range(16):
+      self.safety.init_tests()
+      self.assertFalse(self._park_ignition(self._ui_msg(counter, True, False)), counter)
+
+  def test_ui_warning_counter_wrap(self):
+    for counter in range(16):
+      self.safety.init_tests()
+      self.assertTrue(self._park_ignition(self._ui_msg(counter, False, False), self._ui_msg((counter + 1) % 16, True, False)), counter)
+
+  def test_ui_warning_counter_skipped(self):
+    # a skipped or repeated UI_warning counter is not read, and the next consecutive one is
+    for counter in range(16):
+      latched = (self._ui_msg(counter, True, False), self._ui_msg((counter + 1) % 16, True, False))
+      skipped = self._ui_msg((counter + 3) % 16, False, False)
+      self.safety.init_tests()
+      self.assertTrue(self._park_ignition(*latched, skipped, skipped), counter)
+      self.safety.init_tests()
+      self.assertFalse(self._park_ignition(*latched, skipped, self._ui_msg((counter + 4) % 16, False, False)), counter)
+
+  def test_ui_warning_init_resets(self):
+    # init_tests forgets the latched seatbelt and the previous UI_warning counter
+    self.safety.ignition_can_hook(self._ui_msg(0, True, False))
+    self.safety.ignition_can_hook(self._ui_msg(1, True, False))
+    self.safety.init_tests()
+    self.assertFalse(self._park_ignition())
+    self.safety.init_tests()
+    self.safety.ignition_can_hook(self._ui_msg(0, True, False))
+    self.safety.init_tests()
+    self.assertFalse(self._park_ignition(self._ui_msg(1, True, False)))
+
+  def test_ui_warning_wrong_bus_or_length(self):
+    # a UI_warning on another bus or with another length is ignored, and doesn't advance the previous counter
+    for bus, length_delta in ((1, 0), (2, 0), (3, 0), (0, -1), (0, 1)):
+      wrong = self._ui_msg(1, True, False, bus=bus)
+      if length_delta:
+        wrong = libsafety_py.make_CANPacket(wrong[0].addr, wrong[0].bus, bytes(wrong[0].data[0:7 + length_delta]))
+      self.safety.init_tests()
+      self.assertFalse(self._park_ignition(self._ui_msg(0, True, False), wrong), (bus, length_delta))
+      self.safety.init_tests()
+      self.assertTrue(self._park_ignition(self._ui_msg(0, True, False), wrong, self._ui_msg(1, True, False)), (bus, length_delta))
+
+  def test_ignition_off_park_seatbelt_latched_door_closed(self):
+    self.safety.ignition_can_hook(self._ui_msg(0, True, False))
+    self.safety.ignition_can_hook(self._ui_msg(1, True, False))
+    self.safety.ignition_can_hook(self._gear_msg(2, 4))
+    self.safety.ignition_can_hook(self._gear_msg(3, 4))
+    self.assertTrue(self.safety.get_ignition_can())
+    self.safety.ignition_can_hook(self._gear_msg(4, 1))
+    self.safety.ignition_can_hook(self._gear_msg(5, 1))
+    self.assertTrue(self.safety.get_ignition_can())
+
+  def test_ignition_off_park_unlatched(self):
+    self.safety.ignition_can_hook(self._gear_msg(0, 4))
+    self.safety.ignition_can_hook(self._gear_msg(1, 4))
+    self.assertTrue(self.safety.get_ignition_can())
+    self.safety.ignition_can_hook(self._ui_msg(2, False, False))
+    self.safety.ignition_can_hook(self._ui_msg(3, False, False))
+    self.safety.ignition_can_hook(self._gear_msg(4, 1))
+    self.safety.ignition_can_hook(self._gear_msg(5, 1))
+    self.assertFalse(self.safety.get_ignition_can())
+
+  def test_ignition_off_park_door_open(self):
+    self.safety.ignition_can_hook(self._gear_msg(0, 4))
+    self.safety.ignition_can_hook(self._gear_msg(1, 4))
+    self.assertTrue(self.safety.get_ignition_can())
+    self.safety.ignition_can_hook(self._ui_msg(2, True, True))
+    self.safety.ignition_can_hook(self._ui_msg(3, True, True))
+    self.safety.ignition_can_hook(self._gear_msg(4, 1))
+    self.safety.ignition_can_hook(self._gear_msg(5, 1))
+    self.assertFalse(self.safety.get_ignition_can())
+
+  def test_ignition_off_park_door_open_unlatched(self):
+    self.safety.ignition_can_hook(self._gear_msg(0, 4))
+    self.safety.ignition_can_hook(self._gear_msg(1, 4))
+    self.assertTrue(self.safety.get_ignition_can())
+    self.safety.ignition_can_hook(self._ui_msg(2, False, True))
+    self.safety.ignition_can_hook(self._ui_msg(3, False, True))
+    self.safety.ignition_can_hook(self._gear_msg(4, 1))
+    self.safety.ignition_can_hook(self._gear_msg(5, 1))
+    self.assertFalse(self.safety.get_ignition_can())
+
+
+class TestTeslaWakeOnCan(common.CanIgnitionSafetyTest):
+  # 0x221 VCFRONT_vehiclePowerState drives wake_on_can only: the common ignition harness, read through wake_on_can
   DBC = TESLA_DBC
   IGNITION_VALUES = range(4)
-  IGNITION_ON_VALUES = {3}  # VEHICLE_POWER_STATE_DRIVE
+  IGNITION_ON_VALUES = {1, 2, 3}  # every state but VEHICLE_POWER_STATE_OFF
   IGNITION_COUNTER_MOD = 16
 
   def _ignition_msg(self, value, counter=None, bus=0):
     return self.packer.make_can_msg_safety("VCFRONT_LVPowerState", bus,
                                            {"VCFRONT_LVPowerStateCounter": counter, "VCFRONT_vehiclePowerState": value})
+
+  def _ignition(self, msg, read: bool) -> bool:
+    # wake_on_can_cnt is panda firmware's wake timeout: each msg read resets it, an ignored one leaves it be
+    self.safety.set_wake_on_can_cnt(1234)
+    self.safety.ignition_can_hook(msg)
+    self.assertEqual(read, self.safety.get_wake_on_can_cnt() == 0, "msg read" if read else "msg ignored")
+    self.assertFalse(self.safety.get_ignition_can())
+    return self.safety.get_wake_on_can()
+
+  # 0x221 VCFRONT_LVPowerState is decoupled from ignition (now drives wake_on_can only) - regression guard
+  def test_lv_power_state_does_not_set_ignition(self):
+    self.safety.ignition_can_cnt = 1234
+    self.safety.ignition_can_hook(self._ignition_msg(3, 0))  # VEHICLE_POWER_STATE_DRIVE
+    self.safety.ignition_can_hook(self._ignition_msg(3, 1))
+    self.assertTrue(self.safety.get_wake_on_can())
+    self.assertFalse(self.safety.get_ignition_can())
+    self.assertEqual(1234, self.safety.ignition_can_cnt)
 
 
 class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
@@ -468,10 +676,6 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
       builders += [(i, m, functools.partial(self._rx_check_msg, m.addr, m.bus)) for m in msgs]
     return builders
 
-  def _lkas_button_msg(self, enabled):
-    values = {"UI_activeTouchPoints": 3 if enabled else 0}
-    return self.packer_adas.make_can_msg_safety("UI_status2", CANBUS.vehicle, values)
-
   def _ignore_frequency_check_msgs(self):
     return [self._lkas_button_msg(False)]
 
@@ -498,6 +702,8 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
         self.assertEqual(states[0], states[1])
 
   def _set_mads_screen_button_config(self, finger_flag):
+    # Re-init the Tesla safety mode with the screen-button config threaded over the SP safety param,
+    # exactly as pandad does at runtime (current_safety_param_sp). finger_flag None == OFF.
     param_sp = TeslaSafetyFlagsSP.HAS_VEHICLE_BUS
     if finger_flag is not None:
       param_sp |= finger_flag
@@ -508,8 +714,31 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
   def _touch_points_msg(self, touch_points):
     return self.packer_adas.make_can_msg_safety("UI_status2", CANBUS.vehicle, {"UI_activeTouchPoints": touch_points})
 
-  def test_mads_screen_button_finger_count_match(self):
-    """Configured finger count must match received touch-point count to register a MADS button press."""
+  def _lkas_button_msg(self, enabled):
+    # setUp configures the 3-finger screen button; a "press" lands on 3 touch points.
+    return self._touch_points_msg(3 if enabled else 0)
+
+  def _gesture_grants_lateral(self, touch_points):
+    # MADS enabled; one gesture: armed (0) -> land on `touch_points` -> fingers lifted (0).
+    self.safety.set_mads_params(True, False, False)
+    self.safety.set_controls_allowed_lateral(False)
+    self.safety.set_controls_requested_lateral(False)
+    self.safety.set_mads_button_press(-1)
+    self._rx(self._touch_points_msg(0))
+    self._rx(self._touch_points_msg(touch_points))
+    self._rx(self._touch_points_msg(0))
+    return self.safety.get_controls_allowed_lateral()
+
+  def test_mads_screen_button_finger_count_ge_match(self):
+    """VTB DIVERGENCE from upstream: the received touch-point count must REACH the configured count
+    (`>=`), not equal it. Upstream ships this same matrix asserting `actual == config_count`; that
+    exact match is the storm bug -- UI_activeTouchPoints is noisy and skips integer values, so it
+    misses genuine N-finger presses while openpilot's carstate_ext (which matches `>= N`) goes
+    MADS-active, and the two desync -> controlsMismatchLateral. Live-confirmed on-car 2026-06-25.
+
+    This test is deliberately NOT named test_mads_screen_button_finger_count_match: if a future sync
+    re-introduces upstream's `==` version, it lands alongside this one and goes red instead of
+    silently reverting the fix. See notes/vtb-mads-screenbutton-reconciliation.md."""
     configs = [
       (TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_3_FINGER, 3),
       (TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_4_FINGER, 4),
@@ -520,8 +749,22 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
         with self.subTest(configured=config_count, actual=actual):
           self._set_mads_screen_button_config(config_flag)
           self._rx(self._touch_points_msg(actual))
-          expected = 1 if actual == config_count else 0  # PRESSED vs NOT_PRESSED
+          expected = 1 if actual >= config_count else 0  # PRESSED vs NOT_PRESSED
           self.assertEqual(expected, self.safety.get_mads_button_press())
+
+  def test_mads_screen_button_overshoot_pressed(self):
+    """Explicit `>=` lock-in: configured 4 reads PRESSED at 4 AND at every higher touch count, and
+    NOT_PRESSED below 4. A capacitive tap regularly overshoots its target count; upstream's `==`
+    would drop those presses and desync the panda from openpilot."""
+    self._set_mads_screen_button_config(TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_4_FINGER)
+    for actual in (4, 5, 6, 7):
+      with self.subTest(actual=actual, expected="PRESSED"):
+        self._rx(self._touch_points_msg(actual))
+        self.assertEqual(1, self.safety.get_mads_button_press())
+    for actual in (0, 1, 2, 3):
+      with self.subTest(actual=actual, expected="NOT_PRESSED"):
+        self._rx(self._touch_points_msg(actual))
+        self.assertEqual(0, self.safety.get_mads_button_press())
 
   def test_mads_screen_button_disabled(self):
     """With no finger-count flag set, touch messages must not change the MADS button state from UNAVAILABLE."""
@@ -530,5 +773,37 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
       with self.subTest(actual=actual):
         self._rx(self._touch_points_msg(actual))
         self.assertEqual(-1, self.safety.get_mads_button_press())  # UNAVAILABLE
+
+  def test_mads_button_finger_count(self):
+    """The panda grants the MADS button when active touch points reach the configured count using
+    `>=` (matching openpilot's carstate_ext gesture), threaded via current_safety_param_sp -- NOT an
+    exact `== 3`. The exact match desynced on the noisy, value-skipping touch signal (a tap can jump
+    straight past its target) while openpilot went MADS-active -> the controlsMismatchLateral storm.
+    Parametrized over every configured count {3,4,5} and every touch count 0..6."""
+    cases = [
+      (3, TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_3_FINGER),
+      (4, TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_4_FINGER),
+      (5, TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_5_FINGER),
+    ]
+    for n, param_bit in cases:
+      self._set_mads_screen_button_config(param_bit)
+      for touch_points in range(7):
+        with self.subTest(fingers=n, touch_points=touch_points):
+          self.assertEqual(touch_points >= n, self._gesture_grants_lateral(touch_points),
+                           f"fingers={n} touch={touch_points}: expected grant={touch_points >= n}")
+
+  def test_mads_button_storm_regression(self):
+    """Real storm vector from an on-device route (menu set to 3 fingers): the
+    "3-finger" taps registered on the capacitive screen as 4-5 touch points and never as exactly 3
+    (seg 2's touch counts were only {4, 5}). openpilot fired on `>= 3` and went MADS-active, but the
+    old exact `== 3` never matched -> controlsMismatchLateral ("TAKE CONTROL") 2.0s after each engage.
+    With `>= 3` the 0 -> 5 jump grants cleanly; a tap that only reaches 2 still does not grant."""
+    self._set_mads_screen_button_config(TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_3_FINGER)
+    self.assertTrue(self._gesture_grants_lateral(5),
+                    "0->5 touch jump must grant lateral with >= N (regression: old == 3 failed)")
+    self.assertFalse(self._gesture_grants_lateral(2),
+                     "a tap reaching only 2 points must not grant lateral at N=3")
+
+
 if __name__ == "__main__":
   unittest.main()

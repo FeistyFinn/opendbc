@@ -288,6 +288,7 @@ typedef struct {
   bool relay_malfunction;
   bool gas_pressed;
   bool gas_pressed_prev;
+  bool longitudinal_allowed_on_gas;  // brand opt-in (Tesla cooperative driving): allow longitudinal actuation while the gas pedal is pressed
   bool brake_pressed;
   bool brake_pressed_prev;
   bool regen_braking;
@@ -341,10 +342,13 @@ typedef struct {
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
-  // TODO: Only LKAS (non-emergency) is currently supported since we've only seen it
+  // Car-initiated steering outside of autopilot (sunnypilot/VTB: any non-NONE DAS_steeringControlType):
+  // Lane Departure Avoidance, Emergency Lane Departure Avoidance, Autopark
   bool tesla_stock_lkas;
   bool tesla_stock_lkas_prev;
-  // Only Summon is currently supported due to Autopark not setting Autopark state properly
+  // Summon (includes Smart Summon), from DI_autoparkState
+  // Only works while car is "off" when activated
+  // TODO: Fix when car is "on"
   bool tesla_autopark;
   bool tesla_autopark_prev;
 
@@ -362,6 +366,10 @@ typedef struct {
   bool controls_allowed_lateral;
   bool heartbeat_engaged_mads;                 // MADS enabled, passed in heartbeat USB command
   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
+
+  // VTB: the Tesla MADS button has two sources, each with its own level; mads_button_press is their OR
+  bool tesla_mads_screen_pressed;  // UI_status2 touch points reached the configured count
+  bool tesla_mads_tilt_pressed;    // a right scroll-wheel tilt mapped to MADS is ON
 } SafetyState;
 
 typedef struct {
@@ -430,6 +438,9 @@ typedef struct {
 
   bool tesla_fsd_14;
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
+  // VTB: right scroll-wheel tilts mapped to MADS (VCLEFT_switchStatus, vehicle bus only)
+  bool tesla_mads_tilt_left;
+  bool tesla_mads_tilt_right;
 } SafetySetup;
 
 typedef struct {
