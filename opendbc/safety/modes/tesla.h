@@ -17,6 +17,11 @@
 #define TESLA_VEHICLE_BUS_ADDR_CHECK \
   {.msg = {{0x3DF, 1, 8, 2U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},    /* UI_status2 */ \
 
+// VTB: only checked while a right scroll-wheel tilt is mapped to MADS. 20 Hz is mux 0 and mux 1 combined, so a gap over 1 s lags
+#define TESLA_SWC_ADDR_CHECK \
+  {.msg = {{0x3C2, 1, 8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},    /* VCLEFT_switchStatus */ \
+
+#define TESLA_STEERING_DISENGAGE_TORQUE 500 // cNm
 
 static uint8_t tesla_get_counter(const CANPacket_t *msg) {
   // default: 0x257, 0x118, 0x145, 0x286, 0x311
@@ -84,16 +89,14 @@ static bool tesla_get_quality_flag_valid(const CANPacket_t *msg) {
   return valid;
 }
 
-static int tesla_get_steer_ctrl_type(const int ctrl_type) {
-  int steer_ctrl_type = ctrl_type;
+// openpilot only sends ANGLE_CONTROL (cooperative steering replaces the LANE_KEEP_ASSIST interface).
+// FSD 14 swaps the ANGLE_CONTROL and LANE_KEEP_ASSIST values.
+static uint8_t tesla_angle_ctrl_type(void) {
+  uint8_t angle_ctrl_type = 1U;  // ANGLE_CONTROL
   if (safety_setup.tesla_fsd_14) {
-    if (ctrl_type == 1) {
-      steer_ctrl_type = 2;
-    } else {
-      steer_ctrl_type = 1;
-    }
+    angle_ctrl_type = 2U;
   }
-  return steer_ctrl_type;
+  return angle_ctrl_type;
 }
 
 static void tesla_latch_rising_edge(bool now, bool *prev, bool *latched, bool engaged) {
@@ -106,6 +109,12 @@ static void tesla_latch_rising_edge(bool now, bool *prev, bool *latched, bool en
   *prev = now;
 }
 
+// VTB: the screen and the tilt each keep their own level. One message overwriting the other's level would fabricate
+// rising edges (0x3C2 at 20 Hz interleaved with 0x3DF at 2 Hz), and the MADS state updates after every message
+static void tesla_update_mads_button_press(void) {
+  safety.mads_button_press = (safety.tesla_mads_screen_pressed || safety.tesla_mads_tilt_pressed) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+}
+
 static void tesla_rx_hook(const CANPacket_t *msg) {
   // Steering angle: (0.1 * val) - 819.2 in deg.
   if (msg_matches(msg, 0x370U, 0U)) {
@@ -114,16 +123,45 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
     update_sample(&safety.angle_meas, angle_meas_new);
 
     const uint8_t hands_on_level = msg->data[4] >> 6;  // EPAS3S_handsOnLevel
+    const int torsion_bar_torque = from_offset(GET_BYTES_BE(msg, 2, 2) & 0x0FFFU, 2050);  // EPAS3S_torsionBarTorque in 0.01 Nm
     const uint8_t eac_status = msg->data[6] >> 5;  // EPAS3S_eacStatus
     const uint8_t eac_error_code = msg->data[2] >> 4;  // EPAS3S_eacErrorCode
 
-    // Disengage on normal user override, or if high angle rate fault from user overriding extremely quickly
-    safety.steering_disengage = (hands_on_level >= 3U) || ((eac_status == 0U) && (eac_error_code == 9U));
+    // Disengage on user override, or if high angle rate fault from user overriding extremely quickly
+    safety.steering_disengage = (hands_on_level >= 3U) ||
+                                (torsion_bar_torque > TESLA_STEERING_DISENGAGE_TORQUE) ||
+                                (torsion_bar_torque < -TESLA_STEERING_DISENGAGE_TORQUE) ||
+                                ((eac_status == 0U) && (eac_error_code == 9U));
   }
 
   if (msg_matches(msg, 0x3DFU, 1U)) {
     if (safety_setup.tesla_mads_screen_button_fingers != 0U) {
-      safety.mads_button_press = (msg->data[3] == safety_setup.tesla_mads_screen_button_fingers) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+      /* VTB DIVERGENCE from upstream: `>=`, not `==`. UI_activeTouchPoints (byte 3) is noisy and
+         skips integer values, so an exact match misses genuine N-finger presses: openpilot
+         (carstate_ext, which matches `>= N`) went MADS-active while the panda did not, and the two
+         desynced -> controlsMismatchLateral storm ("TAKE CONTROL" + siren ~2.0s after each engage).
+         Live-confirmed on-car 2026-06-25. Do NOT "fix" this back to `==`; it must stay in lockstep
+         with opendbc/sunnypilot/car/tesla/carstate_ext.py. See
+         notes/vtb-mads-screenbutton-reconciliation.md. Locked by
+         test_mads_screen_button_finger_count_ge_match + test_mads_screen_button_overshoot_pressed. */
+      safety.tesla_mads_screen_pressed = (msg->data[3] >= safety_setup.tesla_mads_screen_button_fingers);
+      tesla_update_mads_button_press();
+    }
+  }
+
+  // VCLEFT_switchStatus, whitelisted only while a right scroll-wheel tilt is mapped to MADS
+  if (msg_matches(msg, 0x3C2U, 1U)) {
+    /* VTB: must stay in lockstep with opendbc/sunnypilot/car/tesla/carstate_ext.py, which raises the MADS button event
+       openpilot acts on: (1) mux 1 frames only, since mux 0 reuses these bits for the seat track switches,
+       (2) pressed means ON (2), never SNA/OFF/FAULT, (3) the level is the OR of the clicks mapped to MADS, so a
+       left -> right change with no OFF frame between is no new edge. openpilot must never see an edge the panda
+       did not, or the two desync -> controlsMismatchLateral. */
+    if ((msg->data[0] & 0x03U) == 1U) {  // VCLEFT_switchStatusIndex
+      const uint8_t tilt_left = msg->data[1] & 0x03U;           // VCLEFT_swcRightTiltLeft
+      const uint8_t tilt_right = (msg->data[1] >> 2) & 0x03U;   // VCLEFT_swcRightTiltRight
+      safety.tesla_mads_tilt_pressed = (safety_setup.tesla_mads_tilt_left && (tilt_left == 2U)) ||
+                                       (safety_setup.tesla_mads_tilt_right && (tilt_right == 2U));
+      tesla_update_mads_button_press();
     }
   }
 
@@ -153,10 +191,10 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
     safety.brake_pressed = ((msg->data[3] >> 5) & 0x03U) == 2U;
   }
 
-  // Cruise and Autopark/Summon state
+  // Cruise and Summon state
   if (msg_matches(msg, 0x286U, 0U)) {
-    // Autopark state
-    uint8_t autopark_state = (msg->data[3] >> 1) & 0x0FU;  // DI_autoparkState
+    // Summon state (safety.tesla_autopark keeps upstream's name)
+    uint8_t autopark_state = (msg->data[3] >> 1) & 0x0FU;  // DI_autoparkState (used by Summon, not actually used by autopark)
     bool tesla_autopark_now = (autopark_state == 3U) ||  // ACTIVE
                               (autopark_state == 4U) ||  // COMPLETE
                               (autopark_state == 9U);    // SELFPARK_STARTED
@@ -188,7 +226,9 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
   // DAS_steeringControl
   if (msg_matches(msg, 0x488U, 2U)) {
     uint8_t steering_control_type = msg->data[2] >> 5;  // DAS_steeringControlType
-    bool tesla_stock_lkas_now = steering_control_type == (uint8_t)tesla_get_steer_ctrl_type(2);  // "LANE_KEEP_ASSIST"
+    // VTB: any car-initiated steering outside of Autopilot latches (Lane Departure Avoidance, Emergency Lane
+    // Departure Avoidance, Autopark), not only LANE_KEEP_ASSIST. Deliberately broader than upstream; keep it on a sync.
+    bool tesla_stock_lkas_now = steering_control_type != 0U;  // not "NONE"
 
     tesla_latch_rising_edge(tesla_stock_lkas_now, &safety.tesla_stock_lkas_prev, &safety.tesla_stock_lkas, safety.controls_allowed || safety.controls_allowed_lateral);
   }
@@ -227,18 +267,15 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     // We use 1/10 deg as a unit here
     int desired_angle = from_offset(GET_BYTES_BE(msg, 0, 2) & 0x7FFFU, 16384);
     uint8_t steer_control_type = msg->data[2] >> 5;  // DAS_steeringControlType
-    const int angle_ctrl_type = tesla_get_steer_ctrl_type(1);
-    const int lkas_ctrl_type = tesla_get_steer_ctrl_type(2);
-    bool steer_control_enabled = (steer_control_type == (uint8_t)angle_ctrl_type) ||  // ANGLE_CONTROL
-                                 (steer_control_type == (uint8_t)lkas_ctrl_type);     // LANE_KEEP_ASSIST
+    const uint8_t angle_ctrl_type = tesla_angle_ctrl_type();
+    bool steer_control_enabled = steer_control_type == angle_ctrl_type;  // ANGLE_CONTROL
 
     if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
       violation = true;
     }
 
-    bool valid_steer_control_type = (steer_control_type == 0U) ||                        // NONE
-                                    (steer_control_type == (uint8_t)angle_ctrl_type) ||  // ANGLE_CONTROL
-                                    (steer_control_type == (uint8_t)lkas_ctrl_type);     // LANE_KEEP_ASSIST
+    bool valid_steer_control_type = (steer_control_type == 0U) ||              // NONE
+                                    (steer_control_type == angle_ctrl_type);  // ANGLE_CONTROL
     if (!valid_steer_control_type) {
       violation = true;
     }
@@ -348,8 +385,14 @@ static safety_config tesla_init(uint16_t param) {
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_3_FINGER = 2;
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_4_FINGER = 4;
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_5_FINGER = 8;
+  // VTB: deliberately high bits, clear of upstream's next allocations (16, 32)
+  const uint16_t TESLA_PARAM_SP_MADS_TILT_LEFT = 0x1000;
+  const uint16_t TESLA_PARAM_SP_MADS_TILT_RIGHT = 0x2000;
 
   bool tesla_has_vehicle_bus = GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_VEHICLE_BUS);
+  // the tilt is read from the vehicle bus, so without it the tilt bits are ignored
+  safety_setup.tesla_mads_tilt_left = tesla_has_vehicle_bus && GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_MADS_TILT_LEFT);
+  safety_setup.tesla_mads_tilt_right = tesla_has_vehicle_bus && GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_MADS_TILT_RIGHT);
 
   if (GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_MADS_SCREEN_BUTTON_3_FINGER)) {
     safety_setup.tesla_mads_screen_button_fingers = 3U;
@@ -360,6 +403,8 @@ static safety_config tesla_init(uint16_t param) {
   } else {
     safety_setup.tesla_mads_screen_button_fingers = 0U;
   }
+  // Tesla keeps longitudinal actuation available during gas override (cooperative driving)
+  safety.longitudinal_allowed_on_gas = true;
   // we need to assume Autopark/Summon on startup since DI_state is a low freq msg.
   // this is so that we don't fault if starting while these systems are active
   safety.tesla_autopark = true;
@@ -373,6 +418,12 @@ static safety_config tesla_init(uint16_t param) {
     TESLA_VEHICLE_BUS_ADDR_CHECK
   };
 
+  static const RxCheck tesla_model3_y_vehicle_bus_swc_rx_checks[] = {
+    TESLA_COMMON_RX_CHECKS
+    TESLA_VEHICLE_BUS_ADDR_CHECK
+    TESLA_SWC_ADDR_CHECK
+  };
+
   safety_config ret;
   if (safety_setup.tesla_longitudinal) {
     SET_TX_MSGS(TESLA_M3_Y_LONG_TX_MSGS, ret);
@@ -381,7 +432,13 @@ static safety_config tesla_init(uint16_t param) {
   }
 
   if (tesla_has_vehicle_bus) {
-    SET_RX_CHECKS(tesla_model3_y_vehicle_bus_rx_checks, ret);
+    // VTB: only a tilt mapped to MADS adds the 0x3C2 check. The rx hook runs only for checked messages, and a
+    // checked message that stops arriving exits controls, so no other config takes on that dependency
+    if (safety_setup.tesla_mads_tilt_left || safety_setup.tesla_mads_tilt_right) {
+      SET_RX_CHECKS(tesla_model3_y_vehicle_bus_swc_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(tesla_model3_y_vehicle_bus_rx_checks, ret);
+    }
   } else {
     SET_RX_CHECKS(tesla_model3_y_rx_checks, ret);
   }
